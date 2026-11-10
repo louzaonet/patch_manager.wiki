@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch-manager/blob/main/CHANGELOG.md).
+Versión 1.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
