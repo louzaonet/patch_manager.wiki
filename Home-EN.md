@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.0.1 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.0.2 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -140,6 +140,8 @@ Reaching the container from your LAN, for example host port 8443 to container 44
 lxc config device add patchmgr https proxy listen=tcp:0.0.0.0:8443 connect=tcp:127.0.0.1:443
 ```
 
+With that proxy device nginx sees every connection as coming from 127.0.0.1, so the failed-login throttle (section 24) is shared by all clients. To keep the real address, create the device with `proxy_protocol=true` and enable the commented lines in `/etc/nginx/sites-available/patch-manager` (`proxy_protocol` on the two `listen 443` lines, `set_real_ip_from` and `real_ip_header`). This variant has only been checked with `nginx -t`, not with a real LXD device.
+
 The container must be able to reach the managed hosts and the LLM endpoint (openrouter.ai, or your own llama-swap/Ollama host).
 
 > If `patch-ai` fails with `status=226/NAMESPACE`, the container doesn't allow the systemd sandboxing options. Comment out the `Protect*`/`Private*` lines in `/etc/systemd/system/patch-ai.service`, then `systemctl daemon-reload`.
@@ -247,6 +249,8 @@ Run the helper on each Mac:
 ```bash
 sudo ./scripts/setup_macos_ssh.sh admin "ssh-ed25519 AAAA... ansible@patch-manager"
 ```
+
+The first argument is the user Ansible will log in as; without it, the script sets up the user who called `sudo`.
 
 It enables Remote Login (on recent macOS this may need Full Disk Access for Terminal; otherwise enable it in System Settings → General → Sharing), checks for the Command Line Tools, configures passwordless sudo and installs the key.
 
@@ -419,6 +423,8 @@ Check the routing with `GET /api/info` (authenticated).
 - **Refresh host data**: starts the Check Updates template in Semaphore for the selected target.
 - Chat: free text. Requests like "patch the web servers, security only, no reboot" produce a plan, never a direct run. The target selector and option checkboxes override what the model extracts.
 
+No plan is created when the requested target is not in the inventory (a typo in a host name does not end up as a plan for every host), or when the service sees no hosts in scope. The answer says so in its first line.
+
 Plans expire after `PLAN_TTL_MINUTES` (default 30) and are kept in memory: restarting the service drops pending plans.
 
 ---
@@ -489,7 +495,7 @@ START → load_inventory → classify_intent ─┬─ analyze_risk / generate_r
 
 Execution is not a node. `POST /api/plans/{id}/approve` (or `/patch approve` in Slack) calls Semaphore with the parameters stored in the plan.
 
-Targets that come from the model are validated as Ansible `--limit` expressions against the inventory (known hosts and groups, `!`/`&` prefixes, `*` wildcards). Anything else is dropped with a warning.
+Targets that come from the model are validated as Ansible `--limit` expressions against the inventory (known hosts and groups, `!`/`&` prefixes, `*` wildcards). Anything else is dropped with a warning: read-only actions carry on with all hosts, and a patch request gets no plan. The host list of a plan is computed in the same order Ansible uses (plain patterns, then `&`, then `!`).
 
 ---
 
@@ -625,7 +631,7 @@ maintenance_window_days: [5, 6]   # 0=Monday ... 6=Sunday
 
 ## 24. Security Notes
 
-- **Dashboard/API auth**: HTTP Basic or bearer token, compared in constant time. Ten failed logins from one address within five minutes get that address a 429 for the rest of the window (in-process brake; add network restrictions in nginx if the dashboard is reachable from untrusted networks). The service refuses to start without `APP_AUTH_PASSWORD` (or with a placeholder/short one). `APP_AUTH_DISABLED=true` exists for local development only.
+- **Dashboard/API auth**: HTTP Basic or bearer token, compared in constant time. Ten failed logins from one address within five minutes get that address a 429 for the rest of the window (in-process brake; add network restrictions in nginx if the dashboard is reachable from untrusted networks). nginx passes the service only the address it sees, never the client's `X-Forwarded-For` header. If another proxy in front does not keep the source address (the LXD proxy device, section 4.1), all clients count as one. The service refuses to start without `APP_AUTH_PASSWORD` (or with a placeholder/short one). `APP_AUTH_DISABLED=true` exists for local development only.
 - **CSRF**: browser POSTs must carry `X-Requested-With: patch-ai`, which a cross-site form can't add.
 - **Human approval**: the agent can only create plans. Execution uses the stored plan parameters, records who approved it (structlog `audit` logger) and can't be triggered by the LLM.
 - **Input to Ansible**: the limit goes to Semaphore's `limit` field, extra vars to `environment` as JSON, and the limit is validated against the inventory. Nothing from the user or the model is concatenated into a command line.
@@ -668,7 +674,7 @@ NVD throttling without an API key (6 s per lookup). Add `NVD_API_KEY` or lower `
 Docker: `docker/semaphore/requirements.txt` must be mounted; native: `/opt/ansible-venv/bin/pip install pywinrm`.
 
 **Rocky: reboot never detected**
-Install `dnf-plugins-core` (provides `dnf needs-restarting`).
+Install `dnf-plugins-core` (provides `dnf needs-restarting`). Without the plugin the playbook treats the dnf error as "no reboot pending".
 
 **macOS: OS updates listed but never installed**
 Apple silicon without `patch_macos_update_user`/password (section 8).

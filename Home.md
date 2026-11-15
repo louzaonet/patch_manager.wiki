@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.0.1 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.0.2 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -140,6 +140,8 @@ Para llegar al contenedor desde tu red local, por ejemplo del puerto 8443 del ho
 lxc config device add patchmgr https proxy listen=tcp:0.0.0.0:8443 connect=tcp:127.0.0.1:443
 ```
 
+Con ese dispositivo proxy, nginx ve todas las conexiones como si vinieran de 127.0.0.1, así que el límite de intentos de login fallidos (sección 24) es común para todos los clientes. Para conservar la dirección real, crea el dispositivo con `proxy_protocol=true` y activa en `/etc/nginx/sites-available/patch-manager` las líneas comentadas (`proxy_protocol` en los dos `listen 443`, `set_real_ip_from` y `real_ip_header`). Esta variante solo está validada con `nginx -t`, no con un dispositivo LXD real.
+
 El contenedor tiene que poder llegar a los hosts gestionados y al endpoint del LLM (openrouter.ai, o tu propio host con llama-swap/Ollama).
 
 > Si `patch-ai` falla con `status=226/NAMESPACE`, el contenedor no admite las opciones de aislamiento de systemd. Comenta las líneas `Protect*`/`Private*` de `/etc/systemd/system/patch-ai.service` y ejecuta `systemctl daemon-reload`.
@@ -247,6 +249,8 @@ Ejecuta el script auxiliar en cada Mac:
 ```bash
 sudo ./scripts/setup_macos_ssh.sh admin "ssh-ed25519 AAAA... ansible@patch-manager"
 ```
+
+El primer argumento es el usuario que usará Ansible; si lo omites, se configura el usuario que llama a `sudo`.
 
 Activa Remote Login (en versiones recientes de macOS puede necesitar acceso total al disco para Terminal; si no, actívalo en Ajustes del Sistema → General → Compartir), comprueba que estén las Command Line Tools, configura sudo sin contraseña e instala la clave.
 
@@ -419,6 +423,8 @@ Comprueba el enrutado con `GET /api/info` (requiere autenticación).
 - **Refresh host data**: lanza la plantilla Check Updates en Semaphore para el destino seleccionado.
 - Chat: texto libre. Peticiones como "patch the web servers, security only, no reboot" generan un plan, nunca una ejecución directa. El selector de destino y las casillas de opciones prevalecen sobre lo que extraiga el modelo.
 
+No se crea ningún plan si el destino pedido no existe en el inventario (una errata en un nombre de host no acaba en un plan para todos los hosts) ni si el servicio no ve ningún host en el alcance. La respuesta lo dice en la primera línea.
+
 Los planes caducan a los `PLAN_TTL_MINUTES` (30 por defecto) y se guardan en memoria: al reiniciar el servicio se pierden los planes pendientes.
 
 ---
@@ -489,7 +495,7 @@ START → load_inventory → classify_intent ─┬─ analyze_risk / generate_r
 
 La ejecución no es un nodo. `POST /api/plans/{id}/approve` (o `/patch approve` en Slack) llama a Semaphore con los parámetros guardados en el plan.
 
-Los destinos que propone el modelo se validan como expresiones `--limit` de Ansible contra el inventario (hosts y grupos conocidos, prefijos `!`/`&`, comodines `*`). Cualquier otra cosa se descarta con un aviso.
+Los destinos que propone el modelo se validan como expresiones `--limit` de Ansible contra el inventario (hosts y grupos conocidos, prefijos `!`/`&`, comodines `*`). Cualquier otra cosa se descarta con un aviso: las acciones de solo lectura siguen con todos los hosts y una petición de parcheo se queda sin plan. La lista de hosts de un plan se calcula con el mismo orden que usa Ansible (patrones normales, después `&`, después `!`).
 
 ---
 
@@ -625,7 +631,7 @@ maintenance_window_days: [5, 6]   # 0=lunes ... 6=domingo
 
 ## 24. Notas de seguridad
 
-- **Autenticación del panel y la API**: HTTP Basic o token bearer, comparados en tiempo constante. Diez intentos fallidos desde una misma dirección en cinco minutos hacen que esa dirección reciba un 429 durante el resto de la ventana (freno dentro del proceso; añade restricciones de red en nginx si el panel es accesible desde redes que no controlas). El servicio no arranca sin `APP_AUTH_PASSWORD` (ni con una de ejemplo o demasiado corta). `APP_AUTH_DISABLED=true` existe solo para desarrollo local.
+- **Autenticación del panel y la API**: HTTP Basic o token bearer, comparados en tiempo constante. Diez intentos fallidos desde una misma dirección en cinco minutos hacen que esa dirección reciba un 429 durante el resto de la ventana (freno dentro del proceso; añade restricciones de red en nginx si el panel es accesible desde redes que no controlas). nginx pasa al servicio solo la dirección que él ve, nunca la cabecera `X-Forwarded-For` del cliente. Si delante hay otro proxy que no conserva la dirección de origen (el dispositivo proxy de LXD, sección 4.1), todos los clientes cuentan como uno. El servicio no arranca sin `APP_AUTH_PASSWORD` (ni con una de ejemplo o demasiado corta). `APP_AUTH_DISABLED=true` existe solo para desarrollo local.
 - **CSRF**: los POST del navegador tienen que llevar `X-Requested-With: patch-ai`, que un formulario de otro sitio no puede añadir.
 - **Aprobación humana**: el agente solo puede crear planes. La ejecución usa los parámetros guardados en el plan, registra quién lo aprobó (logger `audit` de structlog) y el LLM no puede lanzarla.
 - **Entrada hacia Ansible**: el límite va en el campo `limit` de Semaphore, las variables extra en `environment` como JSON, y el límite se valida contra el inventario. Nada de lo que escriban el usuario o el modelo se concatena en una línea de comandos.
@@ -668,7 +674,7 @@ Limitación de NVD sin clave de API (6 s por consulta). Añade `NVD_API_KEY` o b
 Docker: tiene que estar montado `docker/semaphore/requirements.txt`; nativo: `/opt/ansible-venv/bin/pip install pywinrm`.
 
 **Rocky: nunca detecta que hace falta reiniciar**
-Instala `dnf-plugins-core` (aporta `dnf needs-restarting`).
+Instala `dnf-plugins-core` (aporta `dnf needs-restarting`). Sin el plugin, el playbook trata el error de dnf como "sin reinicio pendiente".
 
 **macOS: aparecen actualizaciones del sistema pero nunca se instalan**
 Apple silicon sin `patch_macos_update_user`/contraseña (sección 8).
