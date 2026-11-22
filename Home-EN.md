@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.0.2 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.0.3 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -118,8 +118,8 @@ On the LXD host, from the repository root:
 
 The script launches the container, copies the repository to `/opt/patch-manager` (without local secrets) and runs `deploy/native/install.sh` inside it, which:
 
-- installs ansible-core + pywinrm in `/opt/ansible-venv` and the collections from `requirements.yml`
-- installs Semaphore from the official `.deb` (SQLite database, config in `/etc/semaphore/`)
+- installs ansible-core + pywinrm in `/opt/ansible-venv` and the collections from `requirements.yml`, and links `ansible`, `ansible-playbook` and the other commands into `/usr/local/bin`
+- installs Semaphore from the official `.deb` after checking its SHA-256 (SQLite database, config in `/etc/semaphore/`)
 - creates the Semaphore admin and saves its password in `/etc/semaphore/admin-password`
 - installs the AI service in `/opt/patch-manager/.venv`, config in `/etc/patch-manager/ai.env` with a random dashboard password
 - puts nginx with a self-signed certificate in front (`/` Semaphore, `/ai/` dashboard)
@@ -134,15 +134,47 @@ lxc exec patchmgr -- systemctl restart patch-ai
 lxc exec patchmgr -- journalctl -u patch-ai -f
 ```
 
-Reaching the container from your LAN, for example host port 8443 to container 443:
+Reaching the container from your LAN:
 
-```bash
-lxc config device add patchmgr https proxy listen=tcp:0.0.0.0:8443 connect=tcp:127.0.0.1:443
-```
+- **If the container has its own LAN address** (a profile with a `macvlan` NIC, or a bridge attached to the physical interface; `lxc list` shows it), browse to `https://<container-ip>/`. No proxy device is needed and nginx sees each client's real address.
+- **Otherwise**, use an LXD proxy device, for example host port 9443 to container 443:
+
+  ```bash
+  lxc config device add patchmgr https proxy listen=tcp:0.0.0.0:9443 connect=tcp:127.0.0.1:443
+  ```
+
+  The URL is then the host's, `https://<host-ip>:9443/`. Don't use 8443: it is LXD's default API port (`lxc config get core.https_address`) and the command fails because something is already listening there.
 
 With that proxy device nginx sees every connection as coming from 127.0.0.1, so the failed-login throttle (section 24) is shared by all clients. To keep the real address, create the device with `proxy_protocol=true` and enable the commented lines in `/etc/nginx/sites-available/patch-manager` (`proxy_protocol` on the two `listen 443` lines, `set_real_ip_from` and `real_ip_header`). This variant has only been checked with `nginx -t`, not with a real LXD device.
 
+**macvlan and the LXD host itself.** With a macvlan NIC the host and its containers can't reach each other, even on the same network: from the container the host answers "No route to host". To patch the host that runs the container, give the host an extra macvlan interface with a free address and a route to the container. On Ubuntu with netplan and systemd-networkd, without touching the netplan file (adjust `eth0`, the extra address `10.40.50.231` and the container's `10.40.50.102`; the name of `eth0`'s file comes from `ls /run/systemd/network/`):
+
+```bash
+sudo install -d /etc/systemd/network/10-netplan-eth0.network.d
+printf '[Network]\nMACVLAN=macvlan0\n' | sudo tee /etc/systemd/network/10-netplan-eth0.network.d/macvlan.conf
+printf '[NetDev]\nName=macvlan0\nKind=macvlan\n\n[MACVLAN]\nMode=bridge\n' | sudo tee /etc/systemd/network/macvlan0.netdev
+printf '[Match]\nName=macvlan0\n\n[Network]\nAddress=10.40.50.231/32\n\n[Route]\nDestination=10.40.50.102/32\n' \
+  | sudo tee /etc/systemd/network/macvlan0.network
+sudo networkctl reload && sudo networkctl reconfigure eth0
+lxc exec patchmgr -- ip neigh flush dev eth0      # forget the host's old MAC
+```
+
+`networkctl reconfigure eth0` reconfigures the main interface; do it with console access or accept a short drop. In testing, the host then also answered the container on its normal address, so the inventory could keep using it. Tested on an Ubuntu host with netplan and systemd-networkd; surviving a reboot has not been checked yet.
+
 The container must be able to reach the managed hosts and the LLM endpoint (openrouter.ai, or your own llama-swap/Ollama host).
+
+**Upgrading.** Running `create-container.sh` again on an existing container copies the whole repository, inventory included, and replaces yours with the example one. To upgrade, copy the code without `inventory/` and run the installer again; it keeps `ai.env`, `semaphore.env` and the secrets:
+
+```bash
+# on the LXD host, with the new version in ~/patch_manager
+lxc exec patchmgr -- tar -C /opt --exclude=patch-manager/.venv -czf /root/patch-manager-before.tgz patch-manager
+tar -C ~/patch_manager --exclude=.git --exclude=.venv --exclude='__pycache__' --exclude=./inventory \
+  --exclude=config/.env --exclude=config/ai.env -czf - . \
+  | lxc exec patchmgr -- tar -C /opt/patch-manager -xzf -
+lxc exec patchmgr -- bash /opt/patch-manager/deploy/native/install.sh
+```
+
+Check the CHANGELOG for changes to `inventory/` or new `ai.env` variables; those files are left alone.
 
 > If `patch-ai` fails with `status=226/NAMESPACE`, the container doesn't allow the systemd sandboxing options. Comment out the `Protect*`/`Private*` lines in `/etc/systemd/system/patch-ai.service`, then `systemctl daemon-reload`.
 
@@ -197,15 +229,17 @@ Log in as `admin` (Docker: password from `config/.env`; native: `/etc/semaphore/
 2. **Key Store**: an SSH private key for Linux/macOS, and a "Login with password" entry for Windows (or keep the password in Vault, see section 22).
 3. **Repository**: URL `/opt/patch-manager` (a local path; branch empty).
 4. **Inventory**: type **File**, path `inventory/hosts.yml`. It has to be the file in the repository, because the group variables live next to it in `inventory/group_vars/`. A pasted "static" inventory would run without them.
-5. **Templates** (names must match `SEMAPHORE_TEMPLATE_*` in `ai.env`):
+5. **Templates** (names must match `SEMAPHORE_TEMPLATE_*` in `ai.env` exactly, ignoring case; "Apply Patches (old)" does not count as "Apply Patches"):
 
    | Template | Playbook | Notes |
    |----------|----------|-------|
    | Check Updates | `playbooks/check_updates.yml` | read-only on hosts, schedule it nightly |
-   | Apply Patches | `playbooks/apply_patches.yml` | enable the option that lets a task **override the limit** (`allow_override_limit` in the API). Without it Semaphore accepts the limit and then runs on every host, so the AI service refuses limited runs on such a template |
+   | Apply Patches | `playbooks/apply_patches.yml` | tick **Limit** under **Ansible prompts** in the template: that is the option that lets a task override the limit (`allow_override_limit` in the API). Without it Semaphore accepts the limit and then runs on every host, so the AI service refuses limited runs on such a template |
    | Reboot If Needed | `playbooks/reboot_if_needed.yml` | optional |
 
 6. **API token**: user menu → API Tokens → create. Put it in `SEMAPHORE_API_TOKEN` and restart the AI service.
+
+The **Dry Run** box in Semaphore's run dialog runs Ansible with `--check`. `apply_patches.yml` treats it like `patch_dry_run=true`: it lists what is pending, installs and reboots nothing, and records the run as `DRY-RUN`. `check_updates.yml` only reads and runs the same with or without that box.
 
 Semaphore installs the collections from `collections/requirements.yml` when a task starts. The native install also pre-installs them system-wide.
 
@@ -303,11 +337,13 @@ Docker: set them in `config/.env` (Semaphore forwards them to tasks). Native: `/
 
 Recipients and sender are in `inventory/group_vars/all.yml` (`email_to`, `email_from`).
 
+The AI service can also send its own report, with the risk analysis and a table of every host (section 15). It uses its own SMTP settings in `ai.env`. If that one is enough, set `EMAIL_ENABLED=false` here; note that this also turns off the Apply Patches results email.
+
 ---
 
 ## 11. Running Playbooks from the CLI
 
-From the repository root (`ansible.cfg` points at `inventory/hosts.yml`):
+From the repository root (`ansible.cfg` points at `inventory/hosts.yml`). In the native install, `install.sh` links the commands from `/opt/ansible-venv/bin` into `/usr/local/bin`; on installs older than 1.0.3 use the full path (`/opt/ansible-venv/bin/ansible`) or run the installer again:
 
 ```bash
 ansible-playbook playbooks/check_updates.yml                        # detect, write reports
@@ -316,6 +352,7 @@ ansible-playbook playbooks/apply_patches.yml --tags security_only   # security o
 ansible-playbook playbooks/apply_patches.yml -e patch_security_only=true   # same thing
 ansible-playbook playbooks/apply_patches.yml --limit ubuntu_servers
 ansible-playbook playbooks/apply_patches.yml -e patch_dry_run=true
+ansible-playbook playbooks/apply_patches.yml --check                 # same as patch_dry_run=true
 ansible-playbook playbooks/apply_patches.yml -e patch_reboot_allowed=false
 ansible-playbook playbooks/apply_patches.yml -e patch_serial=25%    # batches per OS group
 ansible-playbook playbooks/reboot_if_needed.yml
@@ -344,6 +381,10 @@ Suggested Semaphore schedules:
 | Check Updates | `15 6 * * *` | fresh data for the dashboard every morning |
 | Apply Patches (security only, `patch_security_only=true`) | `0 3 * * 6` | weekly, inside the maintenance window |
 | Apply Patches (full) | `0 3 1-7 * 6` | first Saturday of the month |
+
+Semaphore evaluates cron in the time zone of the container or host it runs on, which is UTC in the LXD and Docker setups.
+
+To get the AI's analysis by email after each check, schedule the AI service a few minutes later (section 15), e.g. `AUTO_ANALYSIS_CRON=30 0,12 * * *` with Check Updates at `15 0,12 * * *`.
 
 Plans approved from the dashboard run immediately; the maintenance window check (section 23) still applies if enabled.
 
@@ -421,11 +462,38 @@ Check the routing with `GET /api/info` (authenticated).
 - **Analyze risk**: KEV/NVD enrichment + scoring + briefing, with a card per host.
 - **Plan patches**: builds a plan for the selected target and options, lists the hosts grouped by risk and shows **Approve / Reject**. An approved plan is one Semaphore run over the whole scope with the same options for every host; the groups only show what is urgent. To patch the critical hosts first, plan them separately (pick the host or group as target). Approving asks for confirmation, starts the Semaphore task and polls it until it finishes.
 - **Refresh host data**: starts the Check Updates template in Semaphore for the selected target.
+- **Email report now**: runs the scheduled analysis and emails it right away. Only shown when email is configured.
 - Chat: free text. Requests like "patch the web servers, security only, no reboot" produce a plan, never a direct run. The target selector and option checkboxes override what the model extracts.
+
+**Risk overview.** Below the conversation, one row of cards (one per host, highest risk first) that scrolls sideways with the arrows, a swipe or the trackpad, and folds away from its header. Its height doesn't depend on the number of hosts, so the input box always stays on screen. Tapping a card shows the OS, the counts, the report age and the risk factors underneath. Tables in the AI's answers are rendered as tables.
 
 No plan is created when the requested target is not in the inventory (a typo in a host name does not end up as a plan for every host), or when the service sees no hosts in scope. The answer says so in its first line.
 
 Plans expire after `PLAN_TTL_MINUTES` (default 30) and are kept in memory: restarting the service drops pending plans.
+
+### Scheduled report by email
+
+The AI service can run the risk analysis on its own schedule and email the result: a table of every host (risk, security and total updates, report age, KEV, pending reboot) and the AI briefing. In `ai.env`:
+
+```ini
+AUTO_ANALYSIS_CRON=30 0,12 * * *     # minute hour day month weekday; empty = no schedule
+AUTO_ANALYSIS_TZ=UTC                 # time zone of the cron expression; other zones need the tzdata package
+AUTO_ANALYSIS_TARGET=                # Ansible limit; empty = all hosts
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_SECURE=starttls                 # starttls | always (TLS on connect, 465) | never | try
+SMTP_USER=
+SMTP_PASSWORD=
+EMAIL_FROM=Patch Manager <notif@example.com>
+EMAIL_TO=ops@example.com             # several, comma-separated
+PUBLIC_BASE_URL=https://patch-manager.example.com/ai/   # dashboard link in the email
+```
+
+- Schedule the analysis a few minutes after the Check Updates template in Semaphore, so it works on fresh data.
+- The subject carries the number of hosts per level and flags KEV CVEs, hosts that missed the latest check (their report is more than an hour older than the newest one) and a newest report older than `AUTO_ANALYSIS_FRESH_HOURS` hours (default 2), which usually means Check Updates did not run.
+- With `AUTO_ANALYSIS_CRON` set, the service refuses to start if the email settings are missing or the cron expression, time zone or addresses are invalid; the log says which.
+- `GET /api/info` shows the schedule, the next run and the outcome of the last one.
+- If uvicorn runs several worker processes, only one of them schedules the analysis (file lock), so the email goes out once.
 
 ---
 
@@ -495,6 +563,8 @@ START → load_inventory → classify_intent ─┬─ analyze_risk / generate_r
 
 Execution is not a node. `POST /api/plans/{id}/approve` (or `/patch approve` in Slack) calls Semaphore with the parameters stored in the plan.
 
+Without a model, the intent is decided by keywords. Read-only questions ("list pending patches", "which hosts have updates available") are recognised before the bare word "patch", so they don't turn into a plan.
+
 Targets that come from the model are validated as Ansible `--limit` expressions against the inventory (known hosts and groups, `!`/`&` prefixes, `*` wildcards). Anything else is dropped with a warning: read-only actions carry on with all hosts, and a patch request gets no plan. The host list of a plan is computed in the same order Ansible uses (plain patterns, then `&`, then `!`).
 
 ---
@@ -549,12 +619,13 @@ All endpoints except `/api/health` and the webhooks need HTTP Basic or `Authoriz
 | POST | `/api/action/analyze-risk` | risk analysis |
 | POST | `/api/action/plan-patches` | build a plan (nothing runs until it is approved) |
 | POST | `/api/action/run-check` | start the Check Updates template |
+| POST | `/api/action/email-report` | analyse and email the report now (409 when email is not configured, 502 when sending fails) |
 | GET | `/api/plans`, `/api/plans/{id}` | list / show plans |
 | POST | `/api/plans/{id}/approve` | run the plan through Semaphore |
 | POST | `/api/plans/{id}/reject` | reject |
 | GET | `/api/tasks/{task_id}` | Semaphore task status |
 | GET | `/api/inventory` | groups and hosts |
-| GET | `/api/info` | model routing, integrations |
+| GET | `/api/info` | model routing, integrations, scheduled report status |
 | GET | `/api/health` | liveness, no details |
 | POST | `/api/integrations/slack`, `/api/integrations/teams` | webhooks (signature/HMAC verified) |
 
@@ -606,6 +677,19 @@ Use `ansible_facts['...']` in new playbooks; the old injected `ansible_*` fact v
 - One file: `inventory/hosts.yml`. Group variables: `inventory/group_vars/` (Ansible loads them because they sit next to the inventory file).
 - Every managed host goes in exactly one of `ubuntu_servers`, `rocky_servers`, `macos_servers`, `windows_servers` (directly or through child groups). Logical groups like `production` are for `--limit` and appear in the dashboard target list.
 - `patch_criticality: high | medium | low` per host feeds the risk score.
+- `patch_reboot_blocked: true` on a host or group means no playbook reboots it, whatever `patch_reboot_allowed` says, including an approved plan without "Prevent reboots". Use it for LXD or VM hosts (a reboot stops their guests) and for the host that runs Semaphore. To reboot one on purpose: `reboot_if_needed.yml --limit <host> -e patch_reboot_blocked=false`.
+
+  ```yaml
+  # inventory/hosts.yml, in addition to its OS group
+  no_auto_reboot:
+    hosts:
+      lxd-host-01:
+    vars:
+      patch_reboot_blocked: true
+  ```
+
+- Precedence: `inventory/group_vars/all.yml` wins over group vars written in `hosts.yml`. That is why `patch_reboot_allowed: false` under a group's `vars:` in `hosts.yml` has no effect; put it in `inventory/group_vars/<group>.yml`. `patch_reboot_blocked` is not defined in `all.yml` and works in both places.
+- Since 1.0.3 an approved plan only sends `patch_reboot_allowed` when it is `false` ("Prevent reboots"). Before, it sent `true` and overrode whatever the inventory said.
 - Secrets: `ansible-vault encrypt_string`. Inline `!vault` values are fine; the AI service ignores them.
 
 For large or cloud fleets, use a dynamic inventory plugin in Semaphore. The AI service reads the YAML file, so keep at least the OS groups there, or point `INVENTORY_PATH` at an exported copy (`ansible-inventory --list -y > inventory/export.yml`).
@@ -640,6 +724,9 @@ maintenance_window_days: [5, 6]   # 0=Monday ... 6=Sunday
 - **SSH host keys**: `host_key_checking = True` with `StrictHostKeyChecking=accept-new`: first contact is trusted and remembered, a changed key fails the run. Pre-seed `known_hosts` if you want stricter control.
 - **Secrets on disk**: `ai.env`, `.env`, `/etc/semaphore/config.json` are 0600/0640. The AI container doesn't get `config/` at all.
 - **LLM privacy**: prompts contain your message, host names, groups, OS versions, update counts and CVE IDs. No IPs, package lists, credentials or keys. Use a local model if host names are sensitive, or use OpenRouter with `data_collection: deny`.
+- **AI service email**: the subject only carries counts, no host names. The LLM briefing is escaped before it is turned into HTML. With `SMTP_USER` and `SMTP_SECURE=never` the password travels in clear; the service logs a warning at startup.
+- **Semaphore templates**: looked up by exact name; two templates with the same name are an error, not a coin toss.
+- **Semaphore install**: `install.sh` checks the `.deb` SHA-256 against values pinned in the script for the default version; with another `SEMAPHORE_VERSION`, against that release's checksums file (which catches a corrupt download, not a tampered release).
 - **Semaphore**: put it behind the same TLS proxy, enable TOTP or OIDC/LDAP, and keep the `SEMAPHORE_ACCESS_KEY_ENCRYPTION` key backed up (it encrypts the key store).
 
 ---
@@ -653,7 +740,22 @@ The log lists the problem: `LLM_DEFAULT` empty, weak `APP_AUTH_PASSWORD`, Slack 
 Run the Check Updates template. Check that reports appear in `/var/lib/patch-manager/reports/hosts/` and that the AI service can read them (`REPORTS_PATH`). In Docker both containers share the `reports` volume; `volume-init` gives it to uid 1001. If the task log shows "Permission denied" writing the report, compare with `docker compose exec semaphore id -u` and adjust the `chown` in `volume-init`.
 
 **Approve fails with "SEMAPHORE_API_TOKEN is not set" / "Template ... not found"**
-Set the token; make sure the template names match `SEMAPHORE_TEMPLATE_APPLY` / `SEMAPHORE_TEMPLATE_CHECK`. With several projects set `SEMAPHORE_PROJECT_ID`.
+Set the token; make sure the template names match `SEMAPHORE_TEMPLATE_APPLY` / `SEMAPHORE_TEMPLATE_CHECK` exactly (partial names are no longer accepted since 1.0.3). With several projects set `SEMAPHORE_PROJECT_ID`.
+
+**Semaphore: "cross-origin request blocked" when saving anything**
+Semaphore compares the browser's `Origin` with the `Host` header. Behind a port other than 443 (LXD proxy device on 9443, Docker published elsewhere) nginx must pass `Host $http_host`, which keeps the port. The 1.0.3 nginx config does; on an older one, change it in the `location /` block and reload nginx. A reverse proxy in front (another nginx) must pass the original `Host` too.
+
+**`lxc config device add ... listen=tcp:0.0.0.0:8443` says the port is in use**
+That's the LXD API. Use another port, e.g. 9443 (section 4.1).
+
+**`ansible: command not found` in the container**
+Ansible lives in `/opt/ansible-venv`. Run the 1.0.3 `install.sh` again, which creates the links, or use `/opt/ansible-venv/bin/ansible`.
+
+**"No route to host" from the container to the LXD host**
+The container uses macvlan (section 4.1).
+
+**"Missing sudo password" on a host that has the sudoers file**
+Run `sudo visudo -c` on that host. If it says `/etc/sudoers.d` belongs to a uid such as 100000, sudo ignores the directory. It happens in LXD containers copied from another host with a different user mapping: some system files keep a shifted uid. Fix the owner of `/etc/sudoers.d` and its contents (`chown root:root`), and look for more (`find / -xdev -uid +99999`) before changing anything in bulk, ideally after taking a snapshot of the container.
 
 **Approve fails with "does not allow overriding the limit"**
 Enable the limit override option in the Apply Patches template (section 5). The service checks this because Semaphore would otherwise run the plan on all hosts.
@@ -681,6 +783,9 @@ Apple silicon without `patch_macos_update_user`/password (section 8).
 
 **Email not sent**
 `EMAIL_ENABLED=true`, SMTP variables visible to the Ansible process (Docker: `config/.env`; native: `/etc/semaphore/semaphore.env`), `community.general` installed.
+
+**The AI report doesn't arrive**
+Press **Email report now**: if it fails, the dashboard shows the SMTP server's error (port, TLS, a relay that refuses the sender). `GET /api/info` gives the next run and the outcome of the last one; the `patch-ai` log has `report_email_sent` or `auto_analysis_failed`. With `SMTP_SECURE=starttls` and a server without STARTTLS, sending fails on purpose: use `try` or `never` for an internal relay.
 
 **nginx 502**
 Upstream not ready yet or crashed: `docker compose logs semaphore patch-ai`, or `systemctl status semaphore patch-ai`.
