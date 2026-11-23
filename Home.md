@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.1.1 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.2.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -755,6 +755,7 @@ params: {}                      # variables extra que puede dar la IA (ver más 
 run:
   wait: true                    # solo lectura: esperar y responder con los informes nuevos
   timeout: 300                  # segundos, de 10 a 3600
+  on_request: false             # solo lectura: true = se ejecuta con cualquier petición
 reports:
   path: docker-checks/{host}.json   # relativo a REPORTS_PATH, con {host}
   max_age_hours: 192            # más antiguo se marca como "stale"
@@ -767,7 +768,7 @@ Qué hace la IA con ella:
 
 | Petición | `read_only` | `changes` |
 |----------|-------------|-----------|
-| "¿cómo están los dockers?" | responde con los últimos informes | igual |
+| "¿cómo están los dockers?" | responde con los últimos informes; con `run.on_request: true`, la ejecuta y responde con los nuevos | responde con los últimos informes |
 | "lanza el docker check" | ejecuta la plantilla en el momento; con `wait: true` responde con los informes recién escritos, y con `wait: false` da el número de tarea | crea un plan; no se ejecuta nada hasta que alguien lo aprueba |
 
 Un plan de una capacidad se aprueba como uno de parches: panel, API o `/patch approve` en Slack. Al aprobarlo se vuelve a leer el manifiesto, y si se ha borrado o han cambiado la plantilla, el grupo o los parámetros, el plan falla y hay que pedirlo otra vez.
@@ -783,10 +784,14 @@ params:
 ```
 
 - `default` se envía aunque la IA no lo mencione.
+- `required: true`: si falta el valor, la petición se rechaza sin llamar a Semaphore. No se combina con `default`.
 - `string` necesita un `pattern`, que tiene que encajar entero. No hay texto libre.
+- Ningún valor puede contener `{{`, `{%` ni `{#`, permita lo que permita el patrón: Ansible evalúa esas plantillas en el controlador al usar la variable, antes de que el playbook pueda validarla.
 - Un parámetro que no está en el manifiesto se descarta con un aviso; uno con un valor no válido impide la ejecución.
 - Los nombres que empiezan por `ansible_` y las variables mágicas de Ansible (`hostvars`, `groups`, `playbook_dir`...) se rechazan al cargar el manifiesto.
 - Lo que el playbook haga con esos valores es cosa del playbook: si alguno acaba en un comando, valídalo también allí.
+
+**Consultas bajo demanda.** Para capacidades como "dime el espacio en disco de Bluma", cuyo último informe puede ser de otra consulta, pon `run.on_request: true`: cualquier petición la ejecuta. Sin esa opción, una pregunta ("¿hay imágenes nuevas?") se responde con los últimos informes y solo "lánzalo" la ejecuta.
 
 **Destino.** Con `limit_group`, la IA puede limitar a hosts o subgrupos de ese grupo, y un destino con algún host de fuera se rechaza. Si no pide destino, se envía el propio grupo como límite. Sin `limit_group` no se envía límite y la plantilla se ejecuta sobre sus propios hosts; las capacidades con `risk: changes` tienen que llevar `limit_group`, para que el plan diga qué hosts toca.
 

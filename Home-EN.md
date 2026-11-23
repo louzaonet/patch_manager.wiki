@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.1.1 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.2.0 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -755,6 +755,7 @@ params: {}                      # extra vars the AI may set (see below)
 run:
   wait: true                    # read-only: wait and answer from the new reports
   timeout: 300                  # seconds, 10 to 3600
+  on_request: false             # read-only: true = runs on any request
 reports:
   path: docker-checks/{host}.json   # relative to REPORTS_PATH, with {host}
   max_age_hours: 192            # older is marked "stale"
@@ -767,7 +768,7 @@ What the AI does with it:
 
 | Request | `read_only` | `changes` |
 |---------|-------------|-----------|
-| "how are the dockers?" | answers from the latest reports | same |
+| "how are the dockers?" | answers from the latest reports; with `run.on_request: true`, runs it and answers from the new ones | answers from the latest reports |
 | "run the docker check" | runs the template right away; with `wait: true` it answers from the reports just written, with `wait: false` it gives the task number | creates a plan; nothing runs until somebody approves it |
 
 A capability plan is approved like a patch plan: dashboard, API or `/patch approve` in Slack. On approval the manifest is read again, and if it was removed or its template, group or parameters changed, the plan fails and has to be requested again.
@@ -783,10 +784,14 @@ params:
 ```
 
 - `default` is sent even when the AI doesn't mention it.
+- `required: true`: when the value is missing the request is refused without calling Semaphore. Not combined with `default`.
 - `string` needs a `pattern`, which must match the whole value. There is no free text.
+- No value may contain `{{`, `{%` or `{#`, whatever the pattern allows: Ansible renders those templates on the controller when the variable is used, before the playbook can validate it.
 - A parameter that is not in the manifest is dropped with a warning; an invalid value stops the run.
 - Names starting with `ansible_` and Ansible magic variables (`hostvars`, `groups`, `playbook_dir`...) are refused when the manifest is loaded.
 - What the playbook does with those values is up to the playbook: if one ends up in a command, validate it there too.
+
+**On-demand queries.** For capabilities like "tell me the disk space on Bluma", whose last report may be from another query, set `run.on_request: true`: any request runs it. Without it, a question ("are there new images?") is answered from the latest reports and only "run it" runs it.
 
 **Target.** With `limit_group`, the AI can limit the run to hosts or subgroups of that group, and a target with any host outside it is refused. When no target is asked for, the group itself is sent as the limit. Without `limit_group` no limit is sent and the template runs on its own hosts; capabilities with `risk: changes` must have `limit_group`, so the plan says which hosts it touches.
 
