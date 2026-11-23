@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.2.0 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.2.1 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -732,7 +732,7 @@ Since 1.1.0 the AI can use playbooks it doesn't know in advance. Each one is dec
 
 To add one:
 
-1. Write the playbook. If you want the AI to read its results, have it write one JSON file per host under `REPORTS_PATH`, as `docker_check.yml` does with `docker-checks/<host>.json`.
+1. Write the playbook. If you want the AI to read its results, have it write one JSON file per host under `REPORTS_PATH`, as `docker_check.yml` does with `docker-checks/<host>.json`. If an answer may need a total (packages, lines, updates), put it in the JSON already counted: the model doesn't count on its own.
 2. Create the template in Semaphore. If the manifest has `limit_group`, enable the limit override option in the template.
 3. Copy the manifest with the right owner and permissions:
 

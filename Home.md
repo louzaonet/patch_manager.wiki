@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.2.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.2.1 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -732,7 +732,7 @@ Desde la 1.1.0 la IA puede usar playbooks que no conoce de antemano. Cada uno se
 
 Para añadir una:
 
-1. Escribe el playbook. Si quieres que la IA lea sus resultados, haz que deje un JSON por host bajo `REPORTS_PATH`, como hace `docker_check.yml` con `docker-checks/<host>.json`.
+1. Escribe el playbook. Si quieres que la IA lea sus resultados, haz que deje un JSON por host bajo `REPORTS_PATH`, como hace `docker_check.yml` con `docker-checks/<host>.json`. Si la respuesta puede necesitar un total (paquetes, líneas, actualizaciones), ponlo ya contado en el JSON: el modelo no cuenta por su cuenta.
 2. Crea la plantilla en Semaphore. Si el manifiesto tiene `limit_group`, activa en la plantilla la opción de sobrescribir el límite.
 3. Copia el manifiesto con el dueño y los permisos correctos:
 
