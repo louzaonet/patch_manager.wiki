@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.0.3 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.1.0 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -41,6 +41,8 @@ Patch Manager detects, installs and reports OS updates on a mixed fleet of Ubunt
 
 - **Automation**: Ansible playbooks do the deterministic work (detect updates, install, reboot, write reports, send email). Semaphore UI runs them from a browser, on a schedule or through its API.
 - **AI**: a LangGraph agent behind a small FastAPI dashboard. It reads the per-host update reports, enriches the CVEs those hosts report with CISA KEV and NVD data, scores risk, writes briefings and answers questions. When someone asks to patch, it builds a **plan that a human must approve**; only then does it call Semaphore.
+
+You can teach it your own playbooks without code changes: a manifest says which template to run, which parameters it takes and where it leaves its results (section 21, "Capabilities").
 
 The LLM never decides to run anything on its own, and every node has a non-LLM fallback, so the dashboard keeps working (with plainer output) when the model is down.
 
@@ -236,6 +238,8 @@ Log in as `admin` (Docker: password from `config/.env`; native: `/etc/semaphore/
    | Check Updates | `playbooks/check_updates.yml` | read-only on hosts, schedule it nightly |
    | Apply Patches | `playbooks/apply_patches.yml` | tick **Limit** under **Ansible prompts** in the template: that is the option that lets a task override the limit (`allow_override_limit` in the API). Without it Semaphore accepts the limit and then runs on every host, so the AI service refuses limited runs on such a template |
    | Reboot If Needed | `playbooks/reboot_if_needed.yml` | optional |
+   | Package Query | `playbooks/package_query.yml` | read-only; started by the AI when a package version is asked for "right now" (section 15). Tick **Limit** under **Ansible prompts**. Name set with `SEMAPHORE_TEMPLATE_PACKAGES` |
+   | Docker Update | `playbooks/docker_update.yml` | optional (section 21) |
 
 6. **API token**: user menu → API Tokens → create. Put it in `SEMAPHORE_API_TOKEN` and restart the AI service.
 
@@ -356,6 +360,7 @@ ansible-playbook playbooks/apply_patches.yml --check                 # same as p
 ansible-playbook playbooks/apply_patches.yml -e patch_reboot_allowed=false
 ansible-playbook playbooks/apply_patches.yml -e patch_serial=25%    # batches per OS group
 ansible-playbook playbooks/reboot_if_needed.yml
+ansible-playbook playbooks/package_query.yml -e package_query=nginx -e package_query_id=manual01
 ```
 
 Reports are written on the machine running Ansible, under `PATCH_REPORT_DIR` (default `/var/lib/patch-manager/reports`). Set it if you run the CLI elsewhere: `PATCH_REPORT_DIR=/tmp/reports ansible-playbook ...`.
@@ -381,6 +386,7 @@ Suggested Semaphore schedules:
 | Check Updates | `15 6 * * *` | fresh data for the dashboard every morning |
 | Apply Patches (security only, `patch_security_only=true`) | `0 3 * * 6` | weekly, inside the maintenance window |
 | Apply Patches (full) | `0 3 1-7 * 6` | first Saturday of the month |
+| Docker Check | `15 9 * * 6` | find out every week which containers have a newer image (section 21) |
 
 Semaphore evaluates cron in the time zone of the container or host it runs on, which is UTC in the LXD and Docker setups.
 
@@ -463,6 +469,8 @@ Check the routing with `GET /api/info` (authenticated).
 - **Plan patches**: builds a plan for the selected target and options, lists the hosts grouped by risk and shows **Approve / Reject**. An approved plan is one Semaphore run over the whole scope with the same options for every host; the groups only show what is urgent. To patch the critical hosts first, plan them separately (pick the host or group as target). Approving asks for confirmation, starts the Semaphore task and polls it until it finishes.
 - **Refresh host data**: starts the Check Updates template in Semaphore for the selected target.
 - **Email report now**: runs the scheduled analysis and emails it right away. Only shown when email is configured.
+- **Package versions**: "which version of nginx is installed?", "¿está openssh-server instalado en ubuntu_servers?" or `openssl*` with a wildcard. The answer is a host, package and version table built from the data (the model only reads the question, it doesn't write the answer), with the hosts where it is not installed and those without data. It comes from the package inventory that Check Updates keeps (`reports/packages/<host>.json`; turned off with `patch_collect_packages: false`). If you ask for the data "right now", "live" or "ahora", the AI starts the **Package Query** template, waits up to `PACKAGE_QUERY_TIMEOUT` seconds (180 by default) and answers with what the hosts returned; if it doesn't finish in time or the template is missing, it answers from the inventory and says so. It only reads and doesn't go through plan approval. When no package has exactly that name, it shows those that start with it ("python" → `python3`...). Ubuntu and Rocky only; macOS and Windows show up as not checked. Works without an LLM too, with Spanish and English keywords.
+- **Capabilities**: playbooks declared with a manifest (section 21). Ask for them in the chat by name or by what they do ("are there new Docker images?", "run the docker check"). Read-only ones run when asked; the ones that change something create a plan with **Approve / Reject**, and the card shows the template, scope and values. When you don't ask to run one, the answer comes from its latest reports.
 - Chat: free text. Requests like "patch the web servers, security only, no reboot" produce a plan, never a direct run. The target selector and option checkboxes override what the model extracts.
 
 **Risk overview.** Below the conversation, one row of cards (one per host, highest risk first) that scrolls sideways with the arrows, a swipe or the trackpad, and folds away from its header. Its height doesn't depend on the number of hosts, so the input box always stays on screen. Tapping a card shows the OS, the counts, the report age and the risk factors underneath. Tables in the AI's answers are rendered as tables.
@@ -547,6 +555,8 @@ START → load_inventory → classify_intent ─┬─ analyze_risk / generate_r
                                           ├─ apply_patches → enrich_cves → score_risks → build_patch_plan → generate_briefing → END
                                           ├─ check_updates → score_risks → generate_briefing → END
                                           ├─ status → fetch_task_status → generate_briefing → END
+                                          ├─ package_query → query_packages → END
+                                          ├─ capability → run_capability → END
                                           └─ ask_question → handle_question → END
 ```
 
@@ -558,10 +568,14 @@ START → load_inventory → classify_intent ─┬─ analyze_risk / generate_r
 | `score_risks` | 0-100 score per host (section 19) | no |
 | `build_patch_plan` | scope + options + hosts grouped by risk, registered as a pending plan | no |
 | `fetch_task_status` | last Semaphore tasks | no |
+| `query_packages` | versions of a package per host, from the inventory or a live query | no |
+| `run_capability` | manifest-declared capabilities: runs the template, creates a plan or summarises its reports | yes, for the summary, with a fallback that shows the data |
 | `generate_briefing` | markdown briefing | yes, template fallback |
 | `handle_question` | Q&A with inventory context | yes |
 
 Execution is not a node. `POST /api/plans/{id}/approve` (or `/patch approve` in Slack) calls Semaphore with the parameters stored in the plan.
+
+`classify_intent` gets the list of loaded capabilities (name, description, whether they change anything, group and parameters) and can pick the `capability` action. Those with `include_in_analysis: true` add their reports to the `generate_briefing` prompt in **Analyze risk** and in the scheduled analysis.
 
 Without a model, the intent is decided by keywords. Read-only questions ("list pending patches", "which hosts have updates available") are recognised before the bare word "patch", so they don't turn into a plan.
 
@@ -576,6 +590,7 @@ Targets that come from the model are validated as Ansible `--limit` expressions 
 | Source | What it gives |
 |--------|---------------|
 | `reports/hosts/<host>.json` (Check Updates) | pending updates, security updates, CVE IDs (Rocky advisories), reboot pending, report age |
+| `reports/packages/<host>.json` (Check Updates) | installed packages and their versions (Ubuntu and Rocky), for version questions; not part of the score |
 | `inventory/hosts.yml` | `patch_criticality: high/medium/low` per host |
 | CISA KEV | whether a reported CVE is known to be exploited in the wild |
 | NIST NVD 2.0 | CVSS score for each reported CVE ID; recent critical CVEs per OS family as context |
@@ -625,7 +640,9 @@ All endpoints except `/api/health` and the webhooks need HTTP Basic or `Authoriz
 | POST | `/api/plans/{id}/reject` | reject |
 | GET | `/api/tasks/{task_id}` | Semaphore task status |
 | GET | `/api/inventory` | groups and hosts |
-| GET | `/api/info` | model routing, integrations, scheduled report status |
+| GET | `/api/info` | model routing, integrations, scheduled report status, loaded capabilities |
+| GET | `/api/capabilities` | loaded capabilities and rejected manifests, with the reason |
+| POST | `/api/capabilities/reload` | read `CAPABILITIES_PATH` again |
 | GET | `/api/health` | liveness, no details |
 | POST | `/api/integrations/slack`, `/api/integrations/teams` | webhooks (signature/HMAC verified) |
 
@@ -642,6 +659,140 @@ Swagger UI at `/docs` when `APP_ENABLE_DOCS=true` (authenticated).
 ---
 
 ## 21. Custom Recipes
+
+### Updating Docker Compose containers
+
+`playbooks/docker_update.yml` updates the Docker Compose projects of the hosts in the `docker_hosts` group. Each host lists the directories that hold a compose file:
+
+```yaml
+# inventory/hosts.yml (the hosts stay in their OS group too)
+docker_hosts:
+  hosts:
+    photos-01:
+      docker_compose_projects: [/root/immich]
+      docker_wait_retries: 40          # slow start: 40 x 15 s = 10 min
+    joplin-01:
+      docker_compose_projects: [/root/joplin, /root/freshrss]
+```
+
+For every project it:
+
+1. Validates the compose file (it also fails when the directory doesn't exist).
+2. Runs `docker compose pull` and compares image ids before and after to know what changed.
+3. Runs `docker compose up -d`: only containers whose image changed are recreated, and any that were stopped are started.
+4. Waits until every container is `running` and, if it has a healthcheck, `healthy`.
+5. Looks again after `docker_settle_seconds` (20 s): still the same, and none restarted in between. That way a container without a healthcheck that crashes and restarts in a loop isn't taken as fine just because it was `running` at the first look.
+
+`up -d` also starts any services of the project that were stopped and applies changes you made to the compose file or its `.env`. If a project uses a file with another name (`docker-compose.prod.yml`), set `COMPOSE_FILE` in its `.env`.
+
+A project that doesn't get there is recorded as `FAILED` and left as it is, with no rollback to the previous image. The playbook moves on to the next project and the host ends red. `docker image prune` only runs on hosts where everything went well, so the previous image is still there if you want to roll back by hand. Before starting it makes sure the `docker` service is running and enabled.
+
+```bash
+ansible-playbook playbooks/docker_update.yml                          # every host in docker_hosts
+ansible-playbook playbooks/docker_update.yml --limit photos-01
+ansible-playbook playbooks/docker_update.yml -e docker_pull_only=true # download, don't restart
+ansible-playbook playbooks/docker_update.yml --check                  # current state only
+```
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `docker_compose_projects` | `[]` | project directories on the host |
+| `docker_wait_retries` / `docker_wait_delay` | `20` / `15` | how long to wait for everything to be healthy (tries and seconds) |
+| `docker_settle_seconds` | `20` | second look after that long (`0` turns it off) |
+| `docker_ignore_services` | `[]` | services allowed to be stopped (one-shot jobs) |
+| `docker_prune_dangling` | `true` | prune dangling images when everything went well |
+| `docker_service_name` / `docker_manage_service` | `docker` / `true` | service name (snap Docker: `snap.docker.dockerd`) or leave it alone |
+
+The result goes to `reports/docker-runs/<host>.json`: updated images, the state of each container and, on failure, the reason. In Semaphore, create a template with `playbooks/docker_update.yml` and the same inventory. It can be scheduled like the others.
+
+Requires Docker Compose v2 (`docker compose`, not `docker-compose`); tested with Compose 5.7. The pull follows the tags in the compose file: if an application uses a moving tag such as `latest` or `release`, an update can jump a major version. For applications with a database (Immich, for instance), pin the version in the compose file or its `.env` and raise it yourself after reading the release notes, or run `docker_pull_only=true` first.
+
+### Checking for newer images
+
+`playbooks/docker_check.yml` tells which projects in `docker_hosts` have a newer image in their registry without pulling or restarting anything: it compares the digest of each local image with the registry's using `docker buildx imagetools`. It checks the same `docker_compose_projects` as `docker_update.yml` and writes `reports/docker-checks/<host>.json` with the state of each image:
+
+| State | Meaning |
+|-------|---------|
+| `ok` | the local image is the latest for its tag |
+| `update` | the registry has a newer image for that tag |
+| `pinned` | pinned with `@sha256` in the compose file; not checked |
+| `local` | no registry digest |
+| `error` | could not be checked; the host ends red |
+
+```bash
+ansible-playbook playbooks/docker_check.yml
+ansible-playbook playbooks/docker_check.yml --limit photos-01
+```
+
+It needs the buildx plugin on the hosts (package `docker-buildx-plugin`). A locally built image that is in no registry is reported as `error`. With the example manifest in the next subsection, the AI can run it and its results go into the scheduled analysis.
+
+### Capabilities: new playbooks for the AI without code changes
+
+Since 1.1.0 the AI can use playbooks it doesn't know in advance. Each one is declared by a YAML manifest in `CAPABILITIES_PATH` (`/etc/patch-manager/capabilities.d` by default). A person writes the manifest, and it is the contract: the AI only picks which capability to use, the target and its parameter values, and all of that is validated against the manifest.
+
+To add one:
+
+1. Write the playbook. If you want the AI to read its results, have it write one JSON file per host under `REPORTS_PATH`, as `docker_check.yml` does with `docker-checks/<host>.json`.
+2. Create the template in Semaphore. If the manifest has `limit_group`, enable the limit override option in the template.
+3. Copy the manifest with the right owner and permissions:
+
+   ```bash
+   sudo install -o root -g patchai -m 0640 docker_check.yml /etc/patch-manager/capabilities.d/
+   ```
+
+4. Reload with `POST /api/capabilities/reload` or by restarting `patch-ai`. `GET /api/capabilities` lists the loaded and rejected ones, with the reason.
+
+The manifest (the commented example is in `config/capabilities.d.example/docker_check.yml`):
+
+```yaml
+name: docker_check              # unique name: lowercase letters, digits and _
+description: >-                 # goes into the AI prompt: short and precise
+  Checks which Docker Compose projects on the docker hosts have a newer image.
+template: Docker Check          # exact name of the Semaphore template
+risk: read_only                 # read_only | changes
+limit_group: docker_hosts       # group it may target; required with changes
+params: {}                      # extra vars the AI may set (see below)
+run:
+  wait: true                    # read-only: wait and answer from the new reports
+  timeout: 300                  # seconds, 10 to 3600
+reports:
+  path: docker-checks/{host}.json   # relative to REPORTS_PATH, with {host}
+  max_age_hours: 192            # older is marked "stale"
+  max_bytes: 65536              # bigger files are skipped
+include_in_analysis: true       # goes into the scheduled analysis and Analyze risk
+keywords: [docker, containers]  # to pick it when there is no LLM
+```
+
+What the AI does with it:
+
+| Request | `read_only` | `changes` |
+|---------|-------------|-----------|
+| "how are the dockers?" | answers from the latest reports | same |
+| "run the docker check" | runs the template right away; with `wait: true` it answers from the reports just written, with `wait: false` it gives the task number | creates a plan; nothing runs until somebody approves it |
+
+A capability plan is approved like a patch plan: dashboard, API or `/patch approve` in Slack. On approval the manifest is read again, and if it was removed or its template, group or parameters changed, the plan fails and has to be requested again.
+
+**Parameters.**
+
+```yaml
+params:
+  depth:   {type: int, min: 1, max: 5, default: 2, description: levels to check}
+  mode:    {type: enum, values: [fast, full]}
+  verbose: {type: bool, default: false}
+  version: {type: string, pattern: '[0-9]+(\.[0-9]+){0,2}'}
+```
+
+- `default` is sent even when the AI doesn't mention it.
+- `string` needs a `pattern`, which must match the whole value. There is no free text.
+- A parameter that is not in the manifest is dropped with a warning; an invalid value stops the run.
+- Names starting with `ansible_` and Ansible magic variables (`hostvars`, `groups`, `playbook_dir`...) are refused when the manifest is loaded.
+- What the playbook does with those values is up to the playbook: if one ends up in a command, validate it there too.
+
+**Target.** With `limit_group`, the AI can limit the run to hosts or subgroups of that group, and a target with any host outside it is refused. When no target is asked for, the group itself is sent as the limit. Without `limit_group` no limit is sent and the template runs on its own hosts; capabilities with `risk: changes` must have `limit_group`, so the plan says which hosts it touches.
+
+**Rejected manifests.** A manifest is not loaded, and shows up in `GET /api/capabilities` with the reason, when it doesn't match the schema, when the file or the directory is writable by group or others, when it is a symlink, or when its owner is neither root nor the service user. That way the service can't add capabilities to itself. In Docker, mount the directory into the AI container (commented line in `docker/docker-compose.yml`) with root-owned files. With several uvicorn workers, `reload` only reloads the worker that handles the request; restart the service in that case.
+
+### Other playbooks
 
 Add a playbook under `playbooks/` and a template in Semaphore:
 
@@ -718,13 +869,14 @@ maintenance_window_days: [5, 6]   # 0=Monday ... 6=Sunday
 - **Dashboard/API auth**: HTTP Basic or bearer token, compared in constant time. Ten failed logins from one address within five minutes get that address a 429 for the rest of the window (in-process brake; add network restrictions in nginx if the dashboard is reachable from untrusted networks). nginx passes the service only the address it sees, never the client's `X-Forwarded-For` header. If another proxy in front does not keep the source address (the LXD proxy device, section 4.1), all clients count as one. The service refuses to start without `APP_AUTH_PASSWORD` (or with a placeholder/short one). `APP_AUTH_DISABLED=true` exists for local development only.
 - **CSRF**: browser POSTs must carry `X-Requested-With: patch-ai`, which a cross-site form can't add.
 - **Human approval**: the agent can only create plans. Execution uses the stored plan parameters, records who approved it (structlog `audit` logger) and can't be triggered by the LLM.
-- **Input to Ansible**: the limit goes to Semaphore's `limit` field, extra vars to `environment` as JSON, and the limit is validated against the inventory. Nothing from the user or the model is concatenated into a command line.
+- **Input to Ansible**: the limit goes to Semaphore's `limit` field, extra vars to `environment` as JSON, and the limit is validated against the inventory. Nothing from the user or the model is concatenated into a command line. The package name of a live query is validated with the same pattern by the service and by `package_query.yml` (letters, digits, `+ . _ - *`) and reaches `dpkg-query`/`rpm` as an argument, with no shell; package lists are never sent to the LLM.
 - **Webhooks**: Slack signatures (with replay window) and Teams HMAC are mandatory when the integration is enabled; disabled integrations return 404.
 - **Browser hardening**: strict CSP (`script-src 'self'`, no inline handlers), `X-Frame-Options: DENY`, `nosniff`, `no-store` on API responses. The markdown renderer escapes HTML before formatting.
 - **SSH host keys**: `host_key_checking = True` with `StrictHostKeyChecking=accept-new`: first contact is trusted and remembered, a changed key fails the run. Pre-seed `known_hosts` if you want stricter control.
 - **Secrets on disk**: `ai.env`, `.env`, `/etc/semaphore/config.json` are 0600/0640. The AI container doesn't get `config/` at all.
 - **LLM privacy**: prompts contain your message, host names, groups, OS versions, update counts and CVE IDs. No IPs, package lists, credentials or keys. Use a local model if host names are sensitive, or use OpenRouter with `data_collection: deny`.
 - **AI service email**: the subject only carries counts, no host names. The LLM briefing is escaped before it is turned into HTML. With `SMTP_USER` and `SMTP_SECURE=never` the password travels in clear; the service logs a warning at startup.
+- **Capabilities**: the model only picks a loaded capability, the target and parameter values. Template, group, report path and allowed parameters come from the manifest, which the service can't write (file and directory owned by root or the service user, not writable by group or others, no symlinks). `ansible_*` and Ansible magic variables are refused, because as extra vars they could change the interpreter or the shell used on the hosts. Reports are read only inside `REPORTS_PATH`, with a size cap, and reach the model as host data, with the instruction to ignore anything that looks like an order. Capabilities that change something only create plans, and the manifest is checked again on approval.
 - **Semaphore templates**: looked up by exact name; two templates with the same name are an error, not a coin toss.
 - **Semaphore install**: `install.sh` checks the `.deb` SHA-256 against values pinned in the script for the default version; with another `SEMAPHORE_VERSION`, against that release's checksums file (which catches a corrupt download, not a tampered release).
 - **Semaphore**: put it behind the same TLS proxy, enable TOTP or OIDC/LDAP, and keep the `SEMAPHORE_ACCESS_KEY_ENCRYPTION` key backed up (it encrypts the key store).
@@ -759,6 +911,9 @@ Run `sudo visudo -c` on that host. If it says `/etc/sudoers.d` belongs to a uid 
 
 **Approve fails with "does not allow overriding the limit"**
 Enable the limit override option in the Apply Patches template (section 5). The service checks this because Semaphore would otherwise run the plan on all hosts.
+
+**A capability doesn't show up or the AI doesn't use it**
+`GET /api/capabilities` gives the reason for each rejected manifest: permissions, schema or duplicate name. After changing a file, `POST /api/capabilities/reload`. If the AI doesn't pick it, sharpen the `description` and add `keywords` (used when there is no LLM). If running it answers "does not allow overriding the limit", enable that option in its Semaphore template.
 
 **Variables like `patch_windows_categories` are undefined**
 Semaphore is using a static inventory. Use a File inventory pointing at `inventory/hosts.yml` so `inventory/group_vars/` is loaded.

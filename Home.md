@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.0.3 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.1.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -41,6 +41,8 @@ Patch Manager detecta, instala e informa de las actualizaciones del sistema oper
 
 - **Automatización**: los playbooks de Ansible hacen el trabajo determinista (detectar actualizaciones, instalar, reiniciar, escribir informes, enviar correo). Semaphore UI los lanza desde el navegador, según una programación o a través de su API.
 - **IA**: un agente de LangGraph detrás de un pequeño panel en FastAPI. Lee los informes de actualizaciones de cada host, enriquece los CVE que esos hosts reportan con datos de CISA KEV y NVD, puntúa el riesgo, redacta resúmenes y responde preguntas. Cuando alguien pide parchear, prepara un **plan que tiene que aprobar una persona**; solo entonces llama a Semaphore.
+
+Se le pueden enseñar playbooks propios sin tocar el código: basta con un manifiesto que dice qué plantilla lanzar, qué parámetros admite y dónde deja sus resultados (sección 21, "Capacidades").
 
 El LLM nunca decide ejecutar nada por su cuenta, y todos los nodos tienen una alternativa sin LLM, así que el panel sigue funcionando (con una salida más sencilla) cuando el modelo no está disponible.
 
@@ -236,6 +238,8 @@ Entra como `admin` (Docker: contraseña de `config/.env`; nativo: `/etc/semaphor
    | Check Updates | `playbooks/check_updates.yml` | solo lectura en los hosts; prográmala cada noche |
    | Apply Patches | `playbooks/apply_patches.yml` | marca la casilla **Limit** en **Ansible prompts** de la plantilla: es la opción que permite a una tarea sobrescribir el límite (`allow_override_limit` en la API). Sin ella, Semaphore acepta el límite y luego ejecuta en todos los hosts, así que el servicio de IA rechaza ejecuciones limitadas sobre esa plantilla |
    | Reboot If Needed | `playbooks/reboot_if_needed.yml` | opcional |
+   | Package Query | `playbooks/package_query.yml` | solo lectura; la lanza la IA cuando se pide la versión de un paquete "ahora" (sección 15). Marca **Limit** en **Ansible prompts**. El nombre se configura con `SEMAPHORE_TEMPLATE_PACKAGES` |
+   | Docker Update | `playbooks/docker_update.yml` | opcional (sección 21) |
 
 6. **Token de API**: menú de usuario → API Tokens → crear. Ponlo en `SEMAPHORE_API_TOKEN` y reinicia el servicio de IA.
 
@@ -356,6 +360,7 @@ ansible-playbook playbooks/apply_patches.yml --check                 # lo mismo 
 ansible-playbook playbooks/apply_patches.yml -e patch_reboot_allowed=false
 ansible-playbook playbooks/apply_patches.yml -e patch_serial=25%    # por lotes en cada grupo de SO
 ansible-playbook playbooks/reboot_if_needed.yml
+ansible-playbook playbooks/package_query.yml -e package_query=nginx -e package_query_id=manual01
 ```
 
 Los informes se escriben en la máquina que ejecuta Ansible, bajo `PATCH_REPORT_DIR` (por defecto `/var/lib/patch-manager/reports`). Cámbiala si ejecutas la CLI en otro sitio: `PATCH_REPORT_DIR=/tmp/reports ansible-playbook ...`.
@@ -381,6 +386,7 @@ Programaciones sugeridas en Semaphore:
 | Check Updates | `15 6 * * *` | datos frescos en el panel cada mañana |
 | Apply Patches (solo seguridad, `patch_security_only=true`) | `0 3 * * 6` | semanal, dentro de la ventana de mantenimiento |
 | Apply Patches (completo) | `0 3 1-7 * 6` | primer sábado de cada mes |
+| Docker Check | `15 9 * * 6` | saber cada semana qué contenedores tienen imagen nueva (sección 21) |
 
 Semaphore evalúa el cron con la zona horaria del contenedor o host donde se ejecuta, que en las instalaciones LXD y Docker es UTC.
 
@@ -463,6 +469,8 @@ Comprueba el enrutado con `GET /api/info` (requiere autenticación).
 - **Plan patches**: prepara un plan para el destino y las opciones seleccionados, lista los hosts agrupados por riesgo y muestra **Approve / Reject**. Un plan aprobado es una sola ejecución de Semaphore sobre todo el alcance, con las mismas opciones para todos los hosts; los grupos solo indican qué es urgente. Para parchear primero los críticos, planifícalos por separado (elige ese host o grupo como destino). Al aprobar se pide confirmación, se lanza la tarea en Semaphore y se consulta su estado hasta que termina.
 - **Refresh host data**: lanza la plantilla Check Updates en Semaphore para el destino seleccionado.
 - **Email report now**: ejecuta el análisis programado y lo envía por correo en ese momento. Solo aparece si el correo está configurado.
+- **Versiones de paquetes**: "¿qué versión de nginx tenemos instalada?", "is openssh-server installed on ubuntu_servers?" o `openssl*` con comodín. La respuesta es una tabla host, paquete y versión, construida a partir de los datos (el modelo solo interpreta la pregunta, no escribe la respuesta), con los hosts donde no está instalado y los que no tienen datos. Sale del inventario de paquetes que guarda Check Updates (`reports/packages/<host>.json`; se desactiva con `patch_collect_packages: false`). Si pides los datos "ahora", "actualizados" o "right now", la IA lanza la plantilla **Package Query**, espera hasta `PACKAGE_QUERY_TIMEOUT` segundos (180 por defecto) y responde con lo que devolvieron los hosts; si no termina a tiempo o la plantilla no existe, responde con el inventario y lo dice. Es de solo lectura y no pasa por la aprobación de planes. Si ningún paquete se llama exactamente así, muestra los que empiezan por ese nombre ("python" → `python3`...). Solo Ubuntu y Rocky; macOS y Windows aparecen como no consultados. También funciona sin LLM, con palabras clave en español e inglés.
+- **Capacidades**: los playbooks declarados con un manifiesto (sección 21). Se piden en el chat por su nombre o por lo que hacen ("¿hay imágenes de Docker nuevas?", "lanza el docker check"). Las de solo lectura se ejecutan al pedirlas; las que cambian algo crean un plan con **Approve / Reject**, y la tarjeta muestra la plantilla, el alcance y los valores. Si no pides que se ejecute, la respuesta sale de sus últimos informes.
 - Chat: texto libre. Peticiones como "patch the web servers, security only, no reboot" generan un plan, nunca una ejecución directa. El selector de destino y las casillas de opciones prevalecen sobre lo que extraiga el modelo.
 
 **Resumen de riesgo.** Debajo de la conversación, una fila de tarjetas (una por host, de mayor a menor riesgo) que se desplaza en horizontal con las flechas, deslizando el dedo o con el trackpad, y que se puede plegar en su cabecera. Su altura no depende del número de hosts, así que el cuadro de texto siempre queda a la vista. Al tocar una tarjeta se muestran debajo el SO, los recuentos, la antigüedad del informe y los factores de riesgo. Las tablas del resumen de la IA se muestran como tablas.
@@ -547,6 +555,8 @@ START → load_inventory → classify_intent ─┬─ analyze_risk / generate_r
                                           ├─ apply_patches → enrich_cves → score_risks → build_patch_plan → generate_briefing → END
                                           ├─ check_updates → score_risks → generate_briefing → END
                                           ├─ status → fetch_task_status → generate_briefing → END
+                                          ├─ package_query → query_packages → END
+                                          ├─ capability → run_capability → END
                                           └─ ask_question → handle_question → END
 ```
 
@@ -558,10 +568,14 @@ START → load_inventory → classify_intent ─┬─ analyze_risk / generate_r
 | `score_risks` | puntuación de 0 a 100 por host (sección 19) | no |
 | `build_patch_plan` | alcance + opciones + hosts agrupados por riesgo, registrado como plan pendiente | no |
 | `fetch_task_status` | últimas tareas de Semaphore | no |
+| `query_packages` | versiones de un paquete por host, del inventario o de una consulta en vivo | no |
+| `run_capability` | capacidades declaradas por manifiesto: lanza la plantilla, crea un plan o resume sus informes | sí, para el resumen, con alternativa que muestra los datos |
 | `generate_briefing` | resumen en markdown | sí, con alternativa por plantilla |
 | `handle_question` | preguntas y respuestas con el contexto del inventario | sí |
 
 La ejecución no es un nodo. `POST /api/plans/{id}/approve` (o `/patch approve` en Slack) llama a Semaphore con los parámetros guardados en el plan.
+
+`classify_intent` recibe la lista de capacidades cargadas (nombre, descripción, si cambian algo, grupo y parámetros) y puede elegir la acción `capability`. Las que tienen `include_in_analysis: true` añaden sus informes al prompt de `generate_briefing` en **Analyze risk** y en el análisis programado.
 
 Sin modelo disponible, la intención se decide por palabras clave. Las preguntas de consulta ("list pending patches", "which hosts have updates available") se reconocen antes que la palabra "patch" suelta, así que no acaban en un plan.
 
@@ -576,6 +590,7 @@ Los destinos que propone el modelo se validan como expresiones `--limit` de Ansi
 | Fuente | Qué aporta |
 |--------|------------|
 | `reports/hosts/<host>.json` (Check Updates) | actualizaciones pendientes, actualizaciones de seguridad, IDs de CVE (avisos de Rocky), reinicio pendiente, antigüedad del informe |
+| `reports/packages/<host>.json` (Check Updates) | paquetes instalados y su versión (Ubuntu y Rocky), para las preguntas de versiones; no entra en la puntuación |
 | `inventory/hosts.yml` | `patch_criticality: high/medium/low` por host |
 | CISA KEV | si un CVE reportado se está explotando activamente |
 | NIST NVD 2.0 | puntuación CVSS de cada ID de CVE reportado; CVE críticos recientes por familia de SO como contexto |
@@ -625,7 +640,9 @@ Todos los endpoints salvo `/api/health` y los webhooks requieren HTTP Basic o `A
 | POST | `/api/plans/{id}/reject` | rechazar |
 | GET | `/api/tasks/{task_id}` | estado de una tarea de Semaphore |
 | GET | `/api/inventory` | grupos y hosts |
-| GET | `/api/info` | enrutado de modelos, integraciones, estado del informe programado |
+| GET | `/api/info` | enrutado de modelos, integraciones, estado del informe programado, capacidades cargadas |
+| GET | `/api/capabilities` | capacidades cargadas y manifiestos rechazados con el motivo |
+| POST | `/api/capabilities/reload` | volver a leer `CAPABILITIES_PATH` |
 | GET | `/api/health` | comprobación de vida, sin detalles |
 | POST | `/api/integrations/slack`, `/api/integrations/teams` | webhooks (verificados por firma/HMAC) |
 
@@ -642,6 +659,140 @@ Swagger UI en `/docs` cuando `APP_ENABLE_DOCS=true` (requiere autenticación).
 ---
 
 ## 21. Recetas propias
+
+### Actualizar contenedores Docker Compose
+
+`playbooks/docker_update.yml` actualiza los proyectos de Docker Compose de los hosts del grupo `docker_hosts`. Cada host lista los directorios que contienen un fichero compose:
+
+```yaml
+# inventory/hosts.yml (los hosts siguen también en su grupo de SO)
+docker_hosts:
+  hosts:
+    photos-01:
+      docker_compose_projects: [/root/immich]
+      docker_wait_retries: 40          # arranque lento: 40 x 15 s = 10 min
+    joplin-01:
+      docker_compose_projects: [/root/joplin, /root/freshrss]
+```
+
+Por cada proyecto:
+
+1. Valida el fichero compose (también falla si el directorio no existe).
+2. `docker compose pull` y compara los identificadores de imagen de antes y después para saber qué ha cambiado.
+3. `docker compose up -d`: recrea solo los contenedores cuya imagen cambió y arranca los que estuvieran parados.
+4. Espera a que todos los contenedores estén `running` y, si tienen healthcheck, `healthy`.
+5. Vuelve a mirar pasados `docker_settle_seconds` (20 s): siguen igual y ninguno se ha reiniciado entre medias. Así un contenedor sin healthcheck que se cae y se reinicia en bucle no pasa por bueno por estar `running` justo en la primera mirada.
+
+`up -d` también arranca los servicios del proyecto que estuvieran parados y aplica los cambios que hayas hecho en el compose o en su `.env`. Si un proyecto usa un fichero con otro nombre (`docker-compose.prod.yml`), indícalo con `COMPOSE_FILE` en su `.env`.
+
+Un proyecto que no llega a ese estado queda como `FAILED` y se deja como está, sin volver a la imagen anterior. El playbook sigue con el siguiente proyecto y el host termina en rojo. `docker image prune` solo se ejecuta en los hosts donde todo ha ido bien, para que la imagen anterior siga disponible si quieres volver atrás a mano. Antes de empezar se asegura de que el servicio `docker` está arrancado y habilitado.
+
+```bash
+ansible-playbook playbooks/docker_update.yml                          # todos los hosts de docker_hosts
+ansible-playbook playbooks/docker_update.yml --limit photos-01
+ansible-playbook playbooks/docker_update.yml -e docker_pull_only=true # descargar sin reiniciar
+ansible-playbook playbooks/docker_update.yml --check                  # solo el estado actual
+```
+
+| Variable | Por defecto | Para qué |
+|----------|-------------|----------|
+| `docker_compose_projects` | `[]` | directorios de los proyectos del host |
+| `docker_wait_retries` / `docker_wait_delay` | `20` / `15` | cuánto esperar a que todo esté sano (intentos y segundos) |
+| `docker_settle_seconds` | `20` | segunda comprobación tras ese tiempo (`0` la desactiva) |
+| `docker_ignore_services` | `[]` | servicios que pueden estar parados (tareas de un solo uso) |
+| `docker_prune_dangling` | `true` | borrar imágenes huérfanas si todo ha ido bien |
+| `docker_service_name` / `docker_manage_service` | `docker` / `true` | nombre del servicio (Docker de snap: `snap.docker.dockerd`) o no tocarlo |
+
+El resultado queda en `reports/docker-runs/<host>.json`: imágenes actualizadas, estado de cada contenedor y, si falló, el motivo. En Semaphore, crea una plantilla con `playbooks/docker_update.yml` y el mismo inventario. Se puede programar como las demás.
+
+Requiere Docker Compose v2 (`docker compose`, no `docker-compose`); probado con Compose 5.7. El pull respeta las etiquetas del compose: si una aplicación usa una etiqueta móvil como `latest` o `release`, la actualización puede saltar de versión mayor. En aplicaciones con base de datos (Immich, por ejemplo), fija la versión en el compose o en su `.env` y súbela tú después de leer las notas de la versión, o usa primero `docker_pull_only=true`.
+
+### Comprobar si hay imágenes nuevas
+
+`playbooks/docker_check.yml` dice qué proyectos de `docker_hosts` tienen una imagen nueva en su registro sin descargar ni reiniciar nada: compara el digest de cada imagen local con el del registro con `docker buildx imagetools`. Revisa los mismos `docker_compose_projects` que `docker_update.yml` y deja `reports/docker-checks/<host>.json` con el estado de cada imagen:
+
+| Estado | Significado |
+|--------|-------------|
+| `ok` | la imagen local es la última de su etiqueta |
+| `update` | el registro tiene una imagen más nueva para esa etiqueta |
+| `pinned` | fijada con `@sha256` en el compose; no se consulta |
+| `local` | sin digest de registro |
+| `error` | no se pudo consultar; el host termina en rojo |
+
+```bash
+ansible-playbook playbooks/docker_check.yml
+ansible-playbook playbooks/docker_check.yml --limit photos-01
+```
+
+Necesita el plugin buildx en los hosts (paquete `docker-buildx-plugin`). Una imagen construida en local que no está en ningún registro sale como `error`. Con el manifiesto de ejemplo del apartado siguiente, la IA puede lanzarlo y sus resultados entran en el análisis programado.
+
+### Capacidades: playbooks nuevos para la IA sin tocar el código
+
+Desde la 1.1.0 la IA puede usar playbooks que no conoce de antemano. Cada uno se declara con un manifiesto YAML en `CAPABILITIES_PATH` (`/etc/patch-manager/capabilities.d` por defecto). El manifiesto lo escribe una persona y es el contrato: la IA solo elige qué capacidad usar, el destino y los valores de sus parámetros, y todo eso se valida contra el manifiesto.
+
+Para añadir una:
+
+1. Escribe el playbook. Si quieres que la IA lea sus resultados, haz que deje un JSON por host bajo `REPORTS_PATH`, como hace `docker_check.yml` con `docker-checks/<host>.json`.
+2. Crea la plantilla en Semaphore. Si el manifiesto tiene `limit_group`, activa en la plantilla la opción de sobrescribir el límite.
+3. Copia el manifiesto con el dueño y los permisos correctos:
+
+   ```bash
+   sudo install -o root -g patchai -m 0640 docker_check.yml /etc/patch-manager/capabilities.d/
+   ```
+
+4. Recarga con `POST /api/capabilities/reload` o reiniciando `patch-ai`. `GET /api/capabilities` lista las cargadas y las rechazadas, con el motivo.
+
+El manifiesto (el ejemplo comentado está en `config/capabilities.d.example/docker_check.yml`):
+
+```yaml
+name: docker_check              # nombre único: minúsculas, cifras y _
+description: >-                 # va al prompt de la IA: corto y preciso
+  Checks which Docker Compose projects on the docker hosts have a newer image.
+template: Docker Check          # nombre exacto de la plantilla de Semaphore
+risk: read_only                 # read_only | changes
+limit_group: docker_hosts       # grupo al que puede apuntar; obligatorio con changes
+params: {}                      # variables extra que puede dar la IA (ver más abajo)
+run:
+  wait: true                    # solo lectura: esperar y responder con los informes nuevos
+  timeout: 300                  # segundos, de 10 a 3600
+reports:
+  path: docker-checks/{host}.json   # relativo a REPORTS_PATH, con {host}
+  max_age_hours: 192            # más antiguo se marca como "stale"
+  max_bytes: 65536              # los ficheros más grandes se ignoran
+include_in_analysis: true       # entra en el análisis programado y en Analyze risk
+keywords: [docker, contenedores]    # para elegirla cuando no hay LLM
+```
+
+Qué hace la IA con ella:
+
+| Petición | `read_only` | `changes` |
+|----------|-------------|-----------|
+| "¿cómo están los dockers?" | responde con los últimos informes | igual |
+| "lanza el docker check" | ejecuta la plantilla en el momento; con `wait: true` responde con los informes recién escritos, y con `wait: false` da el número de tarea | crea un plan; no se ejecuta nada hasta que alguien lo aprueba |
+
+Un plan de una capacidad se aprueba como uno de parches: panel, API o `/patch approve` en Slack. Al aprobarlo se vuelve a leer el manifiesto, y si se ha borrado o han cambiado la plantilla, el grupo o los parámetros, el plan falla y hay que pedirlo otra vez.
+
+**Parámetros.**
+
+```yaml
+params:
+  depth:   {type: int, min: 1, max: 5, default: 2, description: niveles a revisar}
+  mode:    {type: enum, values: [fast, full]}
+  verbose: {type: bool, default: false}
+  version: {type: string, pattern: '[0-9]+(\.[0-9]+){0,2}'}
+```
+
+- `default` se envía aunque la IA no lo mencione.
+- `string` necesita un `pattern`, que tiene que encajar entero. No hay texto libre.
+- Un parámetro que no está en el manifiesto se descarta con un aviso; uno con un valor no válido impide la ejecución.
+- Los nombres que empiezan por `ansible_` y las variables mágicas de Ansible (`hostvars`, `groups`, `playbook_dir`...) se rechazan al cargar el manifiesto.
+- Lo que el playbook haga con esos valores es cosa del playbook: si alguno acaba en un comando, valídalo también allí.
+
+**Destino.** Con `limit_group`, la IA puede limitar a hosts o subgrupos de ese grupo, y un destino con algún host de fuera se rechaza. Si no pide destino, se envía el propio grupo como límite. Sin `limit_group` no se envía límite y la plantilla se ejecuta sobre sus propios hosts; las capacidades con `risk: changes` tienen que llevar `limit_group`, para que el plan diga qué hosts toca.
+
+**Manifiestos rechazados.** Un manifiesto no se carga, y aparece en `GET /api/capabilities` con el motivo, si no cumple el esquema, si el fichero o el directorio se pueden escribir por el grupo u otros, si es un enlace simbólico o si su dueño no es root ni el usuario del servicio. Así el servicio no puede añadirse capacidades a sí mismo. En Docker, monta el directorio en el contenedor de IA (línea comentada en `docker/docker-compose.yml`) con ficheros de root. Con varios procesos de uvicorn, `reload` solo recarga el que atiende la petición; en ese caso reinicia el servicio.
+
+### Otros playbooks
 
 Añade un playbook en `playbooks/` y una plantilla en Semaphore:
 
@@ -718,13 +869,14 @@ maintenance_window_days: [5, 6]   # 0=lunes ... 6=domingo
 - **Autenticación del panel y la API**: HTTP Basic o token bearer, comparados en tiempo constante. Diez intentos fallidos desde una misma dirección en cinco minutos hacen que esa dirección reciba un 429 durante el resto de la ventana (freno dentro del proceso; añade restricciones de red en nginx si el panel es accesible desde redes que no controlas). nginx pasa al servicio solo la dirección que él ve, nunca la cabecera `X-Forwarded-For` del cliente. Si delante hay otro proxy que no conserva la dirección de origen (el dispositivo proxy de LXD, sección 4.1), todos los clientes cuentan como uno. El servicio no arranca sin `APP_AUTH_PASSWORD` (ni con una de ejemplo o demasiado corta). `APP_AUTH_DISABLED=true` existe solo para desarrollo local.
 - **CSRF**: los POST del navegador tienen que llevar `X-Requested-With: patch-ai`, que un formulario de otro sitio no puede añadir.
 - **Aprobación humana**: el agente solo puede crear planes. La ejecución usa los parámetros guardados en el plan, registra quién lo aprobó (logger `audit` de structlog) y el LLM no puede lanzarla.
-- **Entrada hacia Ansible**: el límite va en el campo `limit` de Semaphore, las variables extra en `environment` como JSON, y el límite se valida contra el inventario. Nada de lo que escriban el usuario o el modelo se concatena en una línea de comandos.
+- **Entrada hacia Ansible**: el límite va en el campo `limit` de Semaphore, las variables extra en `environment` como JSON, y el límite se valida contra el inventario. Nada de lo que escriban el usuario o el modelo se concatena en una línea de comandos. El nombre de paquete de una consulta en vivo se valida con el mismo patrón en el servicio y en `package_query.yml` (letras, cifras, `+ . _ - *`) y llega a `dpkg-query`/`rpm` como argumento, sin shell; las listas de paquetes no se envían al LLM.
 - **Webhooks**: las firmas de Slack (con ventana anti-repetición) y el HMAC de Teams son obligatorios cuando la integración está activada; las integraciones desactivadas devuelven 404.
 - **Endurecimiento en el navegador**: CSP estricta (`script-src 'self'`, sin manejadores en línea), `X-Frame-Options: DENY`, `nosniff` y `no-store` en las respuestas de la API. El renderizador de markdown escapa el HTML antes de dar formato.
 - **Claves de host SSH**: `host_key_checking = True` con `StrictHostKeyChecking=accept-new`: el primer contacto se acepta y se recuerda, y una clave que cambia hace fallar la ejecución. Precarga `known_hosts` si quieres un control más estricto.
 - **Secretos en disco**: `ai.env`, `.env` y `/etc/semaphore/config.json` tienen permisos 0600/0640. El contenedor de IA no recibe `config/` en absoluto.
 - **Privacidad con el LLM**: los prompts contienen tu mensaje, nombres de host, grupos, versiones de SO, recuentos de actualizaciones e IDs de CVE. Ni IPs, ni listas de paquetes, ni credenciales, ni claves. Usa un modelo local si los nombres de host son sensibles, o usa OpenRouter con `data_collection: deny`.
 - **Correo del servicio de IA**: el asunto solo lleva recuentos, sin nombres de host. El resumen del LLM se escapa antes de convertirlo a HTML. Con `SMTP_USER` y `SMTP_SECURE=never` la contraseña viaja en claro; el servicio lo avisa en el log al arrancar.
+- **Capacidades**: el modelo solo elige una capacidad cargada, el destino y valores de parámetros. La plantilla, el grupo, la ruta de informes y los parámetros permitidos salen del manifiesto, que el servicio no puede escribir (fichero y directorio de root o del usuario del servicio, sin escritura para grupo u otros, sin enlaces). Las variables `ansible_*` y las mágicas de Ansible se rechazan, porque como variables extra podrían cambiar el intérprete o la shell que se usa en los hosts. Los informes se leen solo dentro de `REPORTS_PATH`, con tamaño máximo, y llegan al modelo como datos de los hosts, con la instrucción de ignorar lo que parezcan órdenes. Las capacidades que cambian algo solo crean planes, y el manifiesto se vuelve a comprobar al aprobar.
 - **Plantillas de Semaphore**: se buscan por nombre exacto; dos plantillas con el mismo nombre son un error, no se elige una al azar.
 - **Instalación de Semaphore**: `install.sh` comprueba el SHA-256 del `.deb` contra los valores fijados en el script para la versión por defecto; con otra `SEMAPHORE_VERSION`, contra el fichero de checksums de esa release (eso detecta una descarga corrupta, no una release manipulada).
 - **Semaphore**: ponlo detrás del mismo proxy TLS, activa TOTP u OIDC/LDAP y guarda copia de la clave `SEMAPHORE_ACCESS_KEY_ENCRYPTION` (cifra el almacén de claves).
@@ -759,6 +911,9 @@ Mira `sudo visudo -c` en ese host. Si dice que `/etc/sudoers.d` es de un uid com
 
 **La aprobación falla con "does not allow overriding the limit"**
 Activa la opción de sobrescribir el límite en la plantilla Apply Patches (sección 5). El servicio lo comprueba porque, si no, Semaphore ejecutaría el plan en todos los hosts.
+
+**Una capacidad no aparece o la IA no la usa**
+`GET /api/capabilities` da el motivo de cada manifiesto rechazado: permisos, esquema o nombre repetido. Después de cambiar un fichero, `POST /api/capabilities/reload`. Si la IA no la elige, afina la `description` y añade `keywords` (se usan cuando no hay LLM). Si al lanzarla responde "does not allow overriding the limit", activa esa opción en su plantilla de Semaphore.
 
 **Variables como `patch_windows_categories` aparecen sin definir**
 Semaphore está usando un inventario estático. Usa un inventario de tipo File que apunte a `inventory/hosts.yml` para que se cargue `inventory/group_vars/`.
