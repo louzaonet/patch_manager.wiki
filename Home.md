@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.2.1 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.3.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -263,6 +263,8 @@ ssh-copy-id -i ~/.ssh/ansible_key.pub ansible@<host>
 Añade el host bajo `ubuntu_servers` en `inventory/hosts.yml` y pruébalo con `ansible <host> -m ping`.
 
 El modo solo seguridad instala exactamente los paquetes que `apt list --upgradable` muestra como procedentes del pocket `-security`. Si no hay ninguno, no se instala nada.
+
+`apt` no dice qué CVE corrige cada actualización. Los saca el controlador del OVAL de Canonical (sección 19), así que no hace falta instalar nada más en los hosts Ubuntu.
 
 ---
 
@@ -589,7 +591,8 @@ Los destinos que propone el modelo se validan como expresiones `--limit` de Ansi
 
 | Fuente | Qué aporta |
 |--------|------------|
-| `reports/hosts/<host>.json` (Check Updates) | actualizaciones pendientes, actualizaciones de seguridad, IDs de CVE (avisos de Rocky), reinicio pendiente, antigüedad del informe |
+| `reports/hosts/<host>.json` (Check Updates) | actualizaciones pendientes, actualizaciones de seguridad, IDs de CVE (avisos de Rocky; en Ubuntu, el OVAL de Canonical), reinicio pendiente, antigüedad del informe |
+| OVAL de Canonical (controlador) | en Ubuntu: CVE que corrigen las actualizaciones pendientes y el kernel en marcha, CVE solo con Ubuntu Pro y CVE de paquetes sin corrección |
 | `reports/packages/<host>.json` (Check Updates) | paquetes instalados y su versión (Ubuntu y Rocky), para las preguntas de versiones; no entra en la puntuación |
 | `inventory/hosts.yml` | `patch_criticality: high/medium/low` por host |
 | CISA KEV | si un CVE reportado se está explotando activamente |
@@ -597,7 +600,24 @@ Los destinos que propone el modelo se validan como expresiones `--limit` de Ansi
 
 Los resultados de búsqueda por palabra clave en NVD **no** se asignan a los hosts: que un CVE mencione "Windows" no dice nada sobre si a una máquina concreta le falta el parche. Solo cuentan para la puntuación de un host los IDs de CVE que ese host ha reportado a través de los metadatos de sus propios paquetes.
 
-NVD permite 5 peticiones cada 30 segundos sin clave y 50 con ella ([clave gratuita](https://nvd.nist.gov/developers/request-an-api-key)). Las consultas se cachean (24 h), se limitan en frecuencia, se acotan con `NVD_LOOKUP_LIMIT` y `NVD_LOOKUP_BUDGET_SECONDS`, y se hacen primero las que están en KEV.
+NVD permite 5 peticiones cada 30 segundos sin clave y 50 con ella ([clave gratuita](https://nvd.nist.gov/developers/request-an-api-key)). Las consultas se cachean (24 h), se limitan en frecuencia, se acotan con `NVD_LOOKUP_LIMIT` y `NVD_LOOKUP_BUDGET_SECONDS`, y se hacen primero las que están en KEV y después las de mayor prioridad de Canonical.
+
+### CVE de Ubuntu (OVAL de Canonical)
+
+Al final de Check Updates, el controlador ejecuta `playbooks/files/ubuntu_oval_cves.py` una vez para todos los hosts Ubuntu de la ejecución. Cruza la lista de paquetes instalados (`reports/packages/<host>.json`) y el kernel en marcha con los ficheros OVAL que Canonical publica en `security-metadata.canonical.com`:
+
+- **OVAL USN** (de 0,6 a 2 MB por versión): avisos de seguridad con la versión que los corrige. Un aviso cuenta si hay un paquete instalado más antiguo que esa versión, o si el kernel en marcha es más antiguo que el corregido. Sus CVE van a `cves`. Los que solo corrige Ubuntu Pro (versiones `esm`) van a `cves_pro_only`.
+- **OVAL CVE** (de 5 a 14 MB por versión, con `patch_ubuntu_unfixed_cves`): CVE de paquetes instalados que no tienen versión corregida. El kernel se deja fuera, porque sus CVE sin corrección son cientos por variante y saldrían en todos los informes. Se guarda el recuento por prioridad en `unfixed_cve_counts`, los críticos y altos con su paquete en `unfixed_cves_top`, y todos los identificadores en `unfixed_cves` para cruzarlos con KEV.
+
+Cada fichero se descarga solo si ha cambiado y se guarda compilado en `patch_oval_cache_dir` (`reports/oval-cache` por defecto). Si la descarga falla, se usa la copia guardada y el informe lleva `cve_data_warning`; sin copia, lleva `cve_error`. En ningún caso falla Check Updates. Solo se usa la lista de paquetes escrita en la misma ejecución: si la que hay es de antes (con `patch_collect_packages: false`), el informe lleva `cve_error`. Para desactivarlo, `patch_ubuntu_cves: false`; para no bajar el OVAL CVE, `patch_ubuntu_unfixed_cves: false`.
+
+Cosas que conviene saber:
+
+- **Kernel**: cuenta el que corre, no el instalado. Un kernel corregido que espera reinicio sigue sumando sus CVE hasta que se reinicia. Solo se mira en hosts que tienen instalado el `linux-image` de ese kernel. Un contenedor LXD ve en `uname` el kernel del host, y esos CVE se le asignan al host LXD, no a cada contenedor. Si el kernel en marcha es de una serie que el OVAL de esa versión no conoce, el host sale con el factor "Running kernel not covered by Canonical's CVE data" en lugar de darlo por limpio.
+- **Retraso**: el OVAL no se genera en tiempo real; cada fichero lleva la hora a la que lo generó Canonical (`cve_data_at`). Una actualización publicada después sale en `security_without_notice` hasta que llega un fichero nuevo. Ahí aparecen también las del pocket de seguridad que no corrigen ningún CVE, como `tzdata` o algunos paquetes `-dev`.
+- **Gravedad**: si NVD no tiene nota de un CVE de Ubuntu, la puntuación usa la nota más baja del tramo de CVSS de la prioridad de Canonical: crítica 9.0, alta 7.0, media 4.0, baja 0.1.
+- **Ubuntu Pro**: los CVE de `cves_pro_only` no se arreglan con `apt` sin suscripción. Salen como factor y en las notas, y solo suben la nota si alguno está en KEV.
+- **Sin corrección**: no entran en la nota de riesgo, porque parchear no los quita. El informe les dedica una sección, con los que están en KEV primero. Los de prioridad media y baja solo salen como recuento.
 
 ### Puntuación
 
@@ -610,7 +630,7 @@ NVD permite 5 peticiones cada 30 segundos sin clave y 50 con ella ([clave gratui
 | Actualizaciones acumuladas | 10 % | 4 puntos por actualización pendiente, máximo 100 |
 | Reinicio pendiente | 5 % | 100 si hay un reinicio pendiente |
 
-Un CVE en KEV deja al host como mínimo en 80 (CRITICAL). Los hosts sin informe, o con un informe más antiguo que `REPORT_MAX_AGE_HOURS`, quedan marcados en sus factores de riesgo.
+Un CVE en KEV deja al host como mínimo en 80 (CRITICAL), también si es de los que solo corrige Ubuntu Pro. Un KEV sin corrección no cambia la nota, pero sale el primero en los factores y en la sección de CVE sin corrección. Los hosts sin informe, o con un informe más antiguo que `REPORT_MAX_AGE_HOURS`, quedan marcados en sus factores de riesgo.
 
 | Puntuación | Nivel |
 |------------|-------|
@@ -934,6 +954,9 @@ Limitación de NVD sin clave de API (6 s por consulta). Añade `NVD_API_KEY` o b
 
 **Windows: "winrm or requests is not installed"**
 Docker: tiene que estar montado `docker/semaphore/requirements.txt`; nativo: `/opt/ansible-venv/bin/pip install pywinrm`.
+
+**Ubuntu: los informes llevan `cve_error` o `cve_data_warning`**
+El controlador no puede descargar el OVAL de Canonical. Comprueba desde el contenedor `curl -sI https://security-metadata.canonical.com/oval/com.ubuntu.noble.usn.oval.xml.bz2`. Con `cve_data_warning` se está usando la última copia guardada; con `cve_error` no hay ninguna. Si el host no tiene lista de paquetes (`patch_collect_packages: false`), tampoco puede haber CVE.
 
 **Rocky: nunca detecta que hace falta reiniciar**
 Instala `dnf-plugins-core` (aporta `dnf needs-restarting`). Sin el plugin, el playbook trata el error de dnf como "sin reinicio pendiente".
