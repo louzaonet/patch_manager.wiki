@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.4.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.4.1 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -262,7 +262,7 @@ ssh-copy-id -i ~/.ssh/ansible_key.pub ansible@<host>
 
 Añade el host bajo `ubuntu_servers` en `inventory/hosts.yml` y pruébalo con `ansible <host> -m ping`.
 
-El modo solo seguridad instala exactamente los paquetes que `apt list --upgradable` muestra como procedentes del pocket `-security`. Si no hay ninguno, no se instala nada.
+El modo solo seguridad simula una actualización con el pocket `-security` preferido (`apt-get -s -t <versión>-security dist-upgrade`) e instala, con esa misma preferencia, los paquetes cuya versión nueva viene de `-security`. Así entra la corrección de seguridad aunque `-updates` tenga una versión más nueva, y no se instala esa versión más nueva que no es de seguridad. Check Updates cuenta las actualizaciones de seguridad de la misma forma. Si no hay ninguna, no se instala nada. Una corrección que Canonical solo publica en `-updates` no cuenta como de seguridad.
 
 `apt` no dice qué CVE corrige cada actualización. Los saca el controlador del OVAL de Canonical (sección 19), así que no hace falta instalar nada más en los hosts Ubuntu.
 
@@ -304,7 +304,7 @@ patch_macos_update_user: admin
 
 La contraseña se pasa a `softwareupdate --stdinpass` por la entrada estándar y la tarea se ejecuta con `no_log`. Para más de unos pocos Macs, una política de actualizaciones por MDM es mejor herramienta.
 
-Los Macs se parchean de uno en uno. Cuando una actualización necesita reinicio, `softwareupdate --restart` puede apagar el Mac antes de que el comando termine; el playbook tolera la conexión cortada y espera a que el Mac vuelva (hasta `patch_reboot_timeout`). Este camino aún no se ha probado en hardware real, así que haz una primera ejecución sobre un solo Mac con `--limit`. El modo solo seguridad se traduce a `softwareupdate --recommended`, lo más parecido que ofrece Apple.
+Los Macs se parchean de uno en uno. Cuando una actualización necesita reinicio, `softwareupdate --restart` puede apagar el Mac antes de que el comando termine; el playbook tolera la conexión cortada y espera a que el Mac vuelva (hasta `patch_reboot_timeout`). Este camino aún no se ha probado en hardware real, así que haz una primera ejecución sobre un solo Mac con `--limit`. El modo solo seguridad se traduce a `softwareupdate --recommended`, lo más parecido que ofrece Apple. Por lo mismo, el recuento de actualizaciones de seguridad de un Mac es el de las marcadas como recomendadas: una aproximación, porque `softwareupdate` no dice cuáles corrigen vulnerabilidades.
 
 ---
 
@@ -320,9 +320,10 @@ Windows 10 salió del soporte general en octubre de 2025; solo recibe actualizac
    Add-LocalGroupMember -Group "Administrators" -Member "ansible_admin"
    ```
 
-2. Activa WinRM por HTTPS: `powershell -ExecutionPolicy Bypass -File scripts\setup_winrm.ps1`. Crea un certificado autofirmado para el listener, activa NTLM/Negotiate, deja la autenticación Basic **desactivada** y abre el 5986 para los perfiles Dominio y Privado.
-3. Guarda la contraseña con Vault: `ansible-vault encrypt_string 'secreto' --name vault_windows_password`.
-4. Prueba: `ansible win-desktop-01 -m ansible.windows.win_ping`.
+2. Activa WinRM por HTTPS: `powershell -ExecutionPolicy Bypass -File scripts\setup_winrm.ps1 -DnsNames win01,win01.example.lan`, con los nombres por los que Ansible llega al host (`ansible_host`; por defecto, el nombre del equipo; una IP no sirve). Crea un certificado autofirmado para esos nombres, activa NTLM/Negotiate, deja la autenticación Basic **desactivada**, abre el 5986 para los perfiles Dominio y Privado y exporta el certificado, sin la clave privada, a `C:\ProgramData\patch-manager\winrm-<EQUIPO>.pem`.
+3. Copia ese `.pem` al controlador como `inventory/winrm-ca/<host>.pem`. El inventario de ejemplo valida el certificado del listener con él (`ansible_winrm_server_cert_validation: validate` y `ansible_winrm_ca_trust_path`). Con `ignore`, cualquiera que esté en medio de la red puede hacerse pasar por el host y reenviar el intercambio NTLM.
+4. Guarda la contraseña con Vault: `ansible-vault encrypt_string 'secreto' --name vault_windows_password`.
+5. Prueba: `ansible win-desktop-01 -m ansible.windows.win_ping`.
 
 En un dominio es preferible Kerberos (`pywinrm[kerberos]`) a NTLM. Ansible también permite gestionar Windows por OpenSSH, lo que evita WinRM por completo.
 
@@ -336,7 +337,7 @@ Si están activadas, los playbooks envían un resumen en HTML tras cada comproba
 |----------|---------|
 | `EMAIL_ENABLED` | `true` |
 | `SMTP_HOST` / `SMTP_PORT` | `smtp.example.com` / `587` |
-| `SMTP_SECURE` | `starttls` (o `always`, `never`, `try`) |
+| `SMTP_SECURE` | `starttls` (o `always`, `never`, `try`; con usuario, `try` se comporta como `starttls`) |
 | `SMTP_USER` / `SMTP_PASSWORD` | |
 
 Docker: defínelas en `config/.env` (Semaphore las pasa a las tareas). Nativo: `/etc/semaphore/semaphore.env` y luego `systemctl restart semaphore`. CLI: expórtalas en tu shell.
@@ -471,7 +472,7 @@ Comprueba el enrutado con `GET /api/info` (requiere autenticación).
 - **Plan patches**: prepara un plan para el destino y las opciones seleccionados, lista los hosts agrupados por riesgo y muestra **Approve / Reject**. Un plan aprobado es una sola ejecución de Semaphore sobre todo el alcance, con las mismas opciones para todos los hosts; los grupos solo indican qué es urgente. Para parchear primero los críticos, planifícalos por separado (elige ese host o grupo como destino). Al aprobar se pide confirmación, se lanza la tarea en Semaphore y se consulta su estado hasta que termina.
 - **Refresh host data**: lanza la plantilla Check Updates en Semaphore para el destino seleccionado.
 - **Email report now**: ejecuta el análisis programado y lo envía por correo en ese momento. Solo aparece si el correo está configurado.
-- **Versiones de paquetes**: "¿qué versión de nginx tenemos instalada?", "is openssh-server installed on ubuntu_servers?" o `openssl*` con comodín. La respuesta es una tabla host, paquete y versión, construida a partir de los datos (el modelo solo interpreta la pregunta, no escribe la respuesta), con los hosts donde no está instalado y los que no tienen datos. Sale del inventario de paquetes que guarda Check Updates (`reports/packages/<host>.json`; se desactiva con `patch_collect_packages: false`). Si pides los datos "ahora", "actualizados" o "right now", la IA lanza la plantilla **Package Query**, espera hasta `PACKAGE_QUERY_TIMEOUT` segundos (180 por defecto) y responde con lo que devolvieron los hosts; si no termina a tiempo o la plantilla no existe, responde con el inventario y lo dice. Es de solo lectura y no pasa por la aprobación de planes. Si ningún paquete se llama exactamente así, muestra los que empiezan por ese nombre ("python" → `python3`...). Solo Ubuntu y Rocky; macOS y Windows aparecen como no consultados. También funciona sin LLM, con palabras clave en español e inglés.
+- **Versiones de paquetes**: "¿qué versión de nginx tenemos instalada?", "is openssh-server installed on ubuntu_servers?" o `openssl*` con comodín. La respuesta es una tabla host, paquete y versión, construida a partir de los datos (el modelo solo interpreta la pregunta, no escribe la respuesta), con los hosts donde no está instalado y los que no tienen datos. Sale del inventario de paquetes que guarda Check Updates (`reports/packages/<host>.json`; se desactiva con `patch_collect_packages: false`). Si pides los datos "ahora", "actualizados" o "right now", la IA lanza la plantilla **Package Query**, espera hasta `PACKAGE_QUERY_TIMEOUT` segundos (180 por defecto; como mucho `REQUEST_WAIT_MAX`, 270, que queda por debajo del corte de 300 s de nginx) y responde con lo que devolvieron los hosts; si no termina a tiempo o la plantilla no existe, responde con el inventario y lo dice. Es de solo lectura y no pasa por la aprobación de planes. Si ningún paquete se llama exactamente así, muestra los que empiezan por ese nombre ("python" → `python3`...). Solo Ubuntu y Rocky; macOS y Windows aparecen como no consultados. También funciona sin LLM, con palabras clave en español e inglés.
 - **Capacidades**: los playbooks declarados con un manifiesto (sección 21). Se piden en el chat por su nombre o por lo que hacen ("¿hay imágenes de Docker nuevas?", "lanza el docker check"). Las de solo lectura se ejecutan al pedirlas; las que cambian algo crean un plan con **Approve / Reject**, y la tarjeta muestra la plantilla, el alcance y los valores. Si no pides que se ejecute, la respuesta sale de sus últimos informes.
 - Chat: texto libre. Peticiones como "patch the web servers, security only, no reboot" generan un plan, nunca una ejecución directa. El selector de destino y las casillas de opciones prevalecen sobre lo que extraiga el modelo.
 
@@ -528,7 +529,7 @@ Uso:
 /patch reject 3f9c1a2b7d4e
 ```
 
-Todas las peticiones se verifican por firma (ventana de 5 minutos). El endpoint responde dentro del límite de 3 segundos de Slack y publica el resultado después mediante el `response_url` del comando. Solo los usuarios de `SLACK_APPROVER_IDS` pueden aprobar o rechazar.
+Todas las peticiones se verifican por firma (ventana de 5 minutos). El endpoint responde dentro del límite de 3 segundos de Slack y publica el resultado después mediante el `response_url` del comando. Solo los usuarios de `SLACK_APPROVER_IDS` pueden aprobar o rechazar. Con `SLACK_USER_IDS`, solo esos usuarios (y los aprobadores) pueden usar `/patch`; vacío, cualquiera del espacio de trabajo que tenga el comando puede consultar la flota y lanzar comprobaciones de solo lectura.
 
 ---
 
@@ -538,7 +539,7 @@ Los webhooks de conectores de Office 365 (`outlook.office.com/webhook/...`) deja
 
 **Notificaciones**: en el canal, Workflows → "Post to a channel when a webhook request is received". Copia la URL en `TEAMS_WEBHOOK_URL`. El servicio publica Adaptive Cards en el formato que espera esa plantilla.
 
-**Menciones a la app (opcional)**: crea un Outgoing Webhook que apunte a `https://<host>/ai/api/integrations/teams` y pon su token de seguridad en `TEAMS_OUTGOING_SECRET`. Las peticiones se verifican por HMAC. Teams solo espera unos 5 segundos, así que el endpoint confirma al momento y el resumen llega después por el webhook de Workflows.
+**Menciones a la app (opcional)**: crea un Outgoing Webhook que apunte a `https://<host>/ai/api/integrations/teams` y pon su token de seguridad en `TEAMS_OUTGOING_SECRET`. Las peticiones se verifican por HMAC. Con `TEAMS_USER_IDS` (los Object ID de Entra ID, `aadObjectId`), solo esas personas pueden hablar con el bot. Teams solo espera unos 5 segundos, así que el endpoint confirma al momento y el resumen llega después por el webhook de Workflows.
 
 ```ini
 TEAMS_ENABLED=true
@@ -579,7 +580,7 @@ La ejecución no es un nodo. `POST /api/plans/{id}/approve` (o `/patch approve` 
 
 `classify_intent` recibe la lista de capacidades cargadas (nombre, descripción, si cambian algo, grupo y parámetros) y puede elegir la acción `capability`. Las que tienen `include_in_analysis: true` añaden sus informes al prompt de `generate_briefing` en **Analyze risk** y en el análisis programado.
 
-Sin modelo disponible, la intención se decide por palabras clave. Las preguntas de consulta ("list pending patches", "which hosts have updates available") se reconocen antes que la palabra "patch" suelta, así que no acaban en un plan.
+Sin modelo disponible, la intención se decide por palabras clave, en inglés y en español ("actualiza Bluma", "¿qué actualizaciones hay pendientes?", "solo los parches de seguridad", "sin reiniciar"). Las preguntas de consulta ("list pending patches", "¿hay parches disponibles?") se reconocen antes que la palabra "patch" o "parche" suelta, así que no acaban en un plan, y un verbo negado ("no actualices, solo dime el riesgo", "don't install") no cuenta como petición.
 
 Los destinos que propone el modelo se validan como expresiones `--limit` de Ansible contra el inventario (hosts y grupos conocidos, prefijos `!`/`&`, comodines `*`). Cualquier otra cosa se descarta con un aviso: las acciones de solo lectura siguen con todos los hosts y una petición de parcheo se queda sin plan. La lista de hosts de un plan se calcula con el mismo orden que usa Ansible (patrones normales, después `&`, después `!`).
 
@@ -705,7 +706,7 @@ Por cada proyecto:
 
 `up -d` también arranca los servicios del proyecto que estuvieran parados y aplica los cambios que hayas hecho en el compose o en su `.env`. Si un proyecto usa un fichero con otro nombre (`docker-compose.prod.yml`), indícalo con `COMPOSE_FILE` en su `.env`.
 
-Un proyecto que no llega a ese estado queda como `FAILED` y se deja como está, sin volver a la imagen anterior. El playbook sigue con el siguiente proyecto y el host termina en rojo. `docker image prune` solo se ejecuta en los hosts donde todo ha ido bien, para que la imagen anterior siga disponible si quieres volver atrás a mano. Antes de empezar se asegura de que el servicio `docker` está arrancado y habilitado.
+Un proyecto que no llega a ese estado queda como `FAILED` y se deja como está, sin volver a la imagen anterior. El playbook sigue con el siguiente proyecto y el host termina en rojo. Las imágenes que ha sustituido la ejecución solo se borran en los hosts donde todo ha ido bien, para que la anterior siga disponible si quieres volver atrás a mano. Las demás imágenes huérfanas del host no se tocan. Antes de empezar se asegura de que el servicio `docker` está arrancado y habilitado.
 
 ```bash
 ansible-playbook playbooks/docker_update.yml                          # todos los hosts de docker_hosts
@@ -720,7 +721,7 @@ ansible-playbook playbooks/docker_update.yml --check                  # solo el 
 | `docker_wait_retries` / `docker_wait_delay` | `20` / `15` | cuánto esperar a que todo esté sano (intentos y segundos) |
 | `docker_settle_seconds` | `20` | segunda comprobación tras ese tiempo (`0` la desactiva) |
 | `docker_ignore_services` | `[]` | servicios que pueden estar parados (tareas de un solo uso) |
-| `docker_prune_dangling` | `true` | borrar imágenes huérfanas si todo ha ido bien |
+| `docker_prune_dangling` | `true` | borrar las imágenes que ha sustituido la ejecución si todo ha ido bien |
 | `docker_service_name` / `docker_manage_service` | `docker` / `true` | nombre del servicio (Docker de snap: `snap.docker.dockerd`) o no tocarlo |
 
 El resultado queda en `reports/docker-runs/<host>.json`: imágenes actualizadas, estado de cada contenedor y, si falló, el motivo. En Semaphore, crea una plantilla con `playbooks/docker_update.yml` y el mismo inventario. Se puede programar como las demás.
@@ -774,7 +775,7 @@ limit_group: docker_hosts       # grupo al que puede apuntar; obligatorio con ch
 params: {}                      # variables extra que puede dar la IA (ver más abajo)
 run:
   wait: true                    # solo lectura: esperar y responder con los informes nuevos
-  timeout: 300                  # segundos, de 10 a 3600
+  timeout: 300                  # segundos, de 10 a 3600 (la espera de una petición se corta en REQUEST_WAIT_MAX, 270)
   on_request: false             # solo lectura: true = se ejecuta con cualquier petición
 reports:
   path: docker-checks/{host}.json   # relativo a REPORTS_PATH, con {host}
@@ -805,7 +806,7 @@ params:
 
 - `default` se envía aunque la IA no lo mencione.
 - `required: true`: si falta el valor, la petición se rechaza sin llamar a Semaphore. No se combina con `default`.
-- `string` necesita un `pattern`, que tiene que encajar entero. No hay texto libre.
+- `string` necesita un `pattern`, que tiene que encajar entero. No hay texto libre. Un patrón de más de 200 caracteres, o con un grupo con cuantificador repetido sin límite (`(a+)+`, `(\w*)*`), se rechaza: con el motor de Python puede tardar un tiempo exponencial y bloquear el servicio. Las repeticiones con límite (`(\d+\.){3}`) valen.
 - Ningún valor puede contener `{{`, `{%` ni `{#`, permita lo que permita el patrón: Ansible evalúa esas plantillas en el controlador al usar la variable, antes de que el playbook pueda validarla.
 - Un parámetro que no está en el manifiesto se descarta con un aviso; uno con un valor no válido impide la ejecución.
 - Los nombres que empiezan por `ansible_` y las variables mágicas de Ansible (`hostvars`, `groups`, `playbook_dir`...) se rechazan al cargar el manifiesto.
@@ -828,14 +829,16 @@ Dos playbooks para los hosts del grupo `ispconfig_servers` (que siguen también 
 2. Descarga el tar.gz de la versión publicada y prepara el fichero de respuestas. Hasta aquí no cambia nada: si falla, no hay nada que restaurar.
 3. Hace una snapshot LXD si el host tiene `lxd_host` (más abajo).
 4. Ejecuta `php -q update.php --autoinstall=<fichero>`, con un tiempo máximo de `ispconfig_update_timeout` segundos (1800 por defecto).
-5. Comprueba que la versión instalada es la nueva y que lo que funcionaba antes funciona ahora: un servicio que estaba activo y ya no lo está, ningún php-fpm cuando antes había, o el panel o una web que respondían sin 5xx y ahora dan 5xx o nada. Las webs se piden a 127.0.0.1 siguiendo las redirecciones, así que una que manda todo a https se comprueba también por https. Una web que ya fallaba antes no cuenta.
+5. Comprueba que la versión instalada es la nueva y que lo que funcionaba antes funciona ahora: una unidad de systemd que falla y antes no, un servicio que estaba activo y ya no lo está, ningún php-fpm cuando antes había, o el panel o una web que respondían sin 5xx y ahora dan 5xx o nada. Si algo falla, espera `post_recheck_delay` segundos (60) y vuelve a mirar antes de darlo por roto, para no restaurar por un servicio que aún estaba arrancando. Las webs se piden a 127.0.0.1 siguiendo las redirecciones, así que una que manda todo a https se comprueba también por https. Una web que ya fallaba antes no cuenta.
 6. Si algo falla después de la snapshot, la restaura.
 
 Si un host falla, la ejecución se para ahí y no sigue con los demás.
 
 El resultado queda en `reports/ispconfig-runs/<host>.json` (`updated`, `current`, `check_only`, `refused`, `failed`, `error`), con el final de la salida del actualizador y si se restauró.
 
-**Las respuestas.** Por defecto son las del actualizador interactivo (`ispconfig_update.sh`) cuando se pulsa Intro en todas: copia de seguridad sí, reconfigurar permisos en la base de datos maestra no, reconfigurar servicios sí, mismo puerto del panel, sin certificado nuevo del panel, reconfigurar crontab sí. Para cambiar alguna, pon en el inventario `ispconfig_update_answers` solo con esas claves (por ejemplo `{reconfigure_services: false}`): se mezclan con las de por defecto. El fichero se genera en el host a partir del ejemplo que trae el propio tar.gz (`docs/autoinstall_samples/autoinstall.ini.sample`): salen todas sus claves, cada sí/no con la forma que usa el ejemplo (`yes`/`no` o `y`/`n`), y una respuesta para una clave que el ejemplo no tiene detiene la ejecución. Es a propósito: con una clave que falta o un valor que no espera, `update.php` se queda esperando una respuesta que no llega (incidencia 6601 de ISPConfig). La contraseña de root de MariaDB va como `default`, así que `update.php` la lee de `server/lib/mysql_clientdb.conf` y no sale del host.
+**Las respuestas.** Por defecto son las del actualizador interactivo (`ispconfig_update.sh`) cuando se pulsa Intro en todas: copia de seguridad sí, reconfigurar permisos en la base de datos maestra no, reconfigurar servicios sí, mismo puerto del panel, sin certificado nuevo del panel, reconfigurar crontab sí. Para cambiar alguna, pon en el inventario `ispconfig_update_answers` solo con esas claves (por ejemplo `{reconfigure_services: false}`): se mezclan con las de por defecto. El fichero se genera en el host a partir del ejemplo que trae el propio tar.gz (`docs/autoinstall_samples/autoinstall.ini.sample`): salen todas sus claves, cada sí/no con la forma que usa el ejemplo (`yes`/`no` o `y`/`n`), y una respuesta para una clave que el ejemplo no tiene detiene la ejecución. Es a propósito: con una clave que falta o un valor que no espera, `update.php` se queda esperando una respuesta que no llega (incidencia 6601 de ISPConfig). La contraseña de root de MariaDB va como `default`, así que `update.php` la lee de `server/lib/mysql_clientdb.conf` y no sale del host. Un valor con `;`, `#`, comillas, `=`, corchetes o espacios al principio o al final se rechaza, porque cambiaría la línea del fichero. El fichero no se escribe en la salida de la tarea (Semaphore la guarda), por si alguna respuesta lleva una contraseña.
+
+**Integridad.** No hemos encontrado sumas de comprobación publicadas por ISPConfig: el tar.gz se fía del TLS de ispconfig.org. Si quieres más, fija tú la suma de cada versión después de comprobarla (`ispconfig_sha256: {"3.3.3p2": "<sha256>"}`) y, si quieres que sea obligatoria, `ispconfig_require_sha256: true`; con eso, una versión sin suma no se instala.
 
 ```bash
 ansible-playbook playbooks/ispconfig_check.yml
@@ -859,7 +862,7 @@ Check Updates pregunta a cada host Ubuntu con `do-release-upgrade --check-dist-u
 5. `do-release-upgrade -f DistUpgradeViewNonInteractive`, con un tiempo máximo de `patch_release_upgrade_timeout` segundos (7200 por defecto).
 6. Reinicia y comprueba que corre la versión ofrecida.
 7. En hosts de `ispconfig_servers`, reinstala ISPConfig reconfigurando los servicios, como hace falta tras un cambio de versión.
-8. Comprueba que no falla ninguna unidad nueva y que la pila web responde como antes.
+8. Comprueba que no falla ninguna unidad nueva y que la pila web responde como antes; si no, vuelve a mirar `post_recheck_delay` segundos después (60).
 9. Si algo falla, guarda el final de `/var/log/dist-upgrade/main.log` en el informe y restaura la snapshot.
 
 Los repositorios de terceros los desactiva `do-release-upgrade`, como siempre. El informe (`reports/release-upgrades/<host>.json`) lista en `disabled_sources` los que ha marcado como desactivados en esta ejecución (los que ya lo estaban antes no salen), y se quedan así hasta que tú los vuelvas a activar para la versión nueva.
@@ -924,7 +927,7 @@ patch_excluded_packages:
   - kernel*
 ```
 
-En Ubuntu, `patch_excluded_packages` pone los paquetes en hold de dpkg (se deshace con `apt-mark unhold <paquete>`).
+En Ubuntu, `patch_excluded_packages` pone los paquetes en hold de dpkg y lo apunta en `/var/lib/patch-manager/held-packages` del host. Si quitas un paquete de la lista, la siguiente ejecución le quita el hold; los holds puestos a mano no se tocan. Los que dejaron versiones anteriores a la 1.4.1 no están apuntados: quítalos una vez con `apt-mark unhold <paquete>`. En Rocky la exclusión es `dnf --exclude` y solo dura la ejecución.
 
 En los playbooks nuevos usa `ansible_facts['...']`; las antiguas variables de facts `ansible_*` inyectadas están obsoletas desde ansible-core 2.20 y este repositorio las desactiva en `ansible.cfg`.
 
@@ -975,14 +978,16 @@ maintenance_window_days: [5, 6]   # 0=lunes ... 6=domingo
 
 - **Autenticación del panel y la API**: HTTP Basic o token bearer, comparados en tiempo constante. Diez intentos fallidos desde una misma dirección en cinco minutos hacen que esa dirección reciba un 429 durante el resto de la ventana (freno dentro del proceso; añade restricciones de red en nginx si el panel es accesible desde redes que no controlas). nginx pasa al servicio solo la dirección que él ve, nunca la cabecera `X-Forwarded-For` del cliente. Si delante hay otro proxy que no conserva la dirección de origen (el dispositivo proxy de LXD, sección 4.1), todos los clientes cuentan como uno. El servicio no arranca sin `APP_AUTH_PASSWORD` (ni con una de ejemplo o demasiado corta). `APP_AUTH_DISABLED=true` existe solo para desarrollo local.
 - **CSRF**: los POST del navegador tienen que llevar `X-Requested-With: patch-ai`, que un formulario de otro sitio no puede añadir.
-- **Aprobación humana**: el agente solo puede crear planes. La ejecución usa los parámetros guardados en el plan, registra quién lo aprobó (logger `audit` de structlog) y el LLM no puede lanzarla.
+- **Aprobación humana**: el agente solo puede crear planes. La ejecución usa los parámetros guardados en el plan, registra quién lo aprobó (logger `audit` de structlog) y el LLM no puede lanzarla. Al aprobar, el límite se vuelve a resolver contra el inventario: si ahora abarca hosts que el plan no listaba (el inventario cambió mientras tanto), el plan se rechaza.
 - **Entrada hacia Ansible**: el límite va en el campo `limit` de Semaphore, las variables extra en `environment` como JSON, y el límite se valida contra el inventario. Nada de lo que escriban el usuario o el modelo se concatena en una línea de comandos. El nombre de paquete de una consulta en vivo se valida con el mismo patrón en el servicio y en `package_query.yml` (letras, cifras, `+ . _ - *`) y llega a `dpkg-query`/`rpm` como argumento, sin shell; las listas de paquetes no se envían al LLM.
 - **Webhooks**: las firmas de Slack (con ventana anti-repetición) y el HMAC de Teams son obligatorios cuando la integración está activada; las integraciones desactivadas devuelven 404.
 - **Endurecimiento en el navegador**: CSP estricta (`script-src 'self'`, sin manejadores en línea), `X-Frame-Options: DENY`, `nosniff` y `no-store` en las respuestas de la API. El renderizador de markdown escapa el HTML antes de dar formato.
 - **Claves de host SSH**: `host_key_checking = True` con `StrictHostKeyChecking=accept-new`: el primer contacto se acepta y se recuerda, y una clave que cambia hace fallar la ejecución. Precarga `known_hosts` si quieres un control más estricto.
 - **Secretos en disco**: `ai.env`, `.env` y `/etc/semaphore/config.json` tienen permisos 0600/0640. El contenedor de IA no recibe `config/` en absoluto.
+- **Informes**: llevan listas de paquetes y nombres de host. En la instalación nativa los directorios son 2750 y los ficheros 0640, del grupo `patchreports` (`patch_report_dir_mode`, `patch_report_file_mode`); `install.sh` corrige los que dejaron versiones anteriores. En Docker siguen en 0755/0644 dentro del volumen, porque patch-ai corre con otro uid.
+- **Dirección del cliente en Docker**: patch-ai solo acepta `X-Forwarded-For` de la dirección fija de nginx (`PATCH_PROXY_IP`, en una subred fija `PATCH_NET_SUBNET`), así que otro contenedor de `patch-net` no puede elegir su dirección para esquivar el freno de intentos fallidos.
 - **Privacidad con el LLM**: los prompts contienen tu mensaje, nombres de host, grupos, versiones de SO, recuentos de actualizaciones e IDs de CVE. Ni IPs, ni listas de paquetes, ni credenciales, ni claves. Usa un modelo local si los nombres de host son sensibles, o usa OpenRouter con `data_collection: deny`.
-- **Correo del servicio de IA**: el asunto solo lleva recuentos, sin nombres de host. El resumen del LLM se escapa antes de convertirlo a HTML. Con `SMTP_USER` y `SMTP_SECURE=never` la contraseña viaja en claro; el servicio lo avisa en el log al arrancar.
+- **Correo del servicio de IA**: el asunto solo lleva recuentos, sin nombres de host. El resumen del LLM se escapa antes de convertirlo a HTML. Con `SMTP_USER` y `SMTP_SECURE=never` la contraseña viaja en claro; el servicio lo avisa en el log al arrancar. Con `SMTP_SECURE=try` y usuario, si el servidor no ofrece STARTTLS (o alguien en medio quita la oferta) no se inicia sesión y el envío falla; los correos de los playbooks hacen lo mismo. Solo `never` manda la contraseña en claro, y tiene que pedirse expresamente.
 - **Capacidades**: el modelo solo elige una capacidad cargada, el destino y valores de parámetros. La plantilla, el grupo, la ruta de informes y los parámetros permitidos salen del manifiesto, que el servicio no puede escribir (fichero y directorio de root o del usuario del servicio, sin escritura para grupo u otros, sin enlaces). Las variables `ansible_*` y las mágicas de Ansible se rechazan, porque como variables extra podrían cambiar el intérprete o la shell que se usa en los hosts. Los informes se leen solo dentro de `REPORTS_PATH`, con tamaño máximo, y llegan al modelo como datos de los hosts, con la instrucción de ignorar lo que parezcan órdenes. Las capacidades que cambian algo solo crean planes, y el manifiesto se vuelve a comprobar al aprobar.
 - **Plantillas de Semaphore**: se buscan por nombre exacto; dos plantillas con el mismo nombre son un error, no se elige una al azar.
 - **Instalación de Semaphore**: `install.sh` comprueba el SHA-256 del `.deb` contra los valores fijados en el script para la versión por defecto; con otra `SEMAPHORE_VERSION`, contra el fichero de checksums de esa release (eso detecta una descarga corrupta, no una release manipulada).
@@ -1056,7 +1061,7 @@ Apple silicon sin `patch_macos_update_user`/contraseña (sección 8).
 `EMAIL_ENABLED=true`, variables SMTP visibles para el proceso de Ansible (Docker: `config/.env`; nativo: `/etc/semaphore/semaphore.env`) y `community.general` instalada.
 
 **No llega el informe de la IA**
-Pulsa **Email report now**: si falla, el panel muestra el error del servidor SMTP (puerto, TLS, relay que no acepta el remitente). `GET /api/info` da la próxima ejecución y el resultado de la última; el log de `patch-ai` registra `report_email_sent` o `auto_analysis_failed`. Con `SMTP_SECURE=starttls` y un servidor sin STARTTLS el envío falla a propósito: usa `try` o `never` si es un relay interno.
+Pulsa **Email report now**: si falla, el panel muestra el error del servidor SMTP (puerto, TLS, relay que no acepta el remitente). `GET /api/info` da la próxima ejecución y el resultado de la última; el log de `patch-ai` registra `report_email_sent` o `auto_analysis_failed`. Con `SMTP_SECURE=starttls` y un servidor sin STARTTLS el envío falla a propósito: usa `try` o `never` si es un relay interno. Con usuario y contraseña, `try` también falla sin STARTTLS (no manda la contraseña en claro); solo `never` lo permite.
 
 **nginx devuelve 502**
 El servicio de detrás aún no está listo o se ha caído: `docker compose logs semaphore patch-ai`, o `systemctl status semaphore patch-ai`.
@@ -1076,6 +1081,8 @@ ruff check app tests
 ansible-lint playbooks inventory
 ansible-playbook --syntax-check playbooks/*.yml
 ```
+
+**Dependencias.** `requirements.txt` tiene los rangos de versiones; `requirements.lock`, las versiones exactas con las que pasan los tests (Python 3.12 y 3.13), con el hash de cada fichero. `install.sh` y el Dockerfile instalan desde el lock con `pip install --require-hashes`; si el lock no sirve para el Python del sistema, `install.sh` avisa y usa `requirements.txt`. Cómo regenerarlo después de probar versiones nuevas está en la cabecera del fichero.
 
 Para ejecutar el servicio en local:
 

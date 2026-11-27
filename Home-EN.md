@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.4.0 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.4.1 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -262,7 +262,7 @@ ssh-copy-id -i ~/.ssh/ansible_key.pub ansible@<host>
 
 Add the host under `ubuntu_servers` in `inventory/hosts.yml` and test with `ansible <host> -m ping`.
 
-Security-only mode installs exactly the packages that `apt list --upgradable` shows coming from the `-security` pocket. If there are none, nothing is installed.
+Security-only mode simulates an upgrade with the `-security` pocket preferred (`apt-get -s -t <codename>-security dist-upgrade`) and installs, with that same preference, the packages whose new version comes from `-security`. So the security fix goes in even when `-updates` has a newer version, and that newer non-security version is not installed. Check Updates counts security updates the same way. If there are none, nothing is installed. A fix Canonical only ships in `-updates` doesn't count as security.
 
 `apt` doesn't say which CVEs an update fixes. The controller gets them from Canonical's OVAL data (section 19), so nothing else has to be installed on Ubuntu hosts.
 
@@ -304,7 +304,7 @@ patch_macos_update_user: admin
 
 The password goes to `softwareupdate --stdinpass` on stdin and the task runs with `no_log`. For more than a handful of Macs, an MDM software update policy is the better tool.
 
-Macs are patched one at a time. When an update needs a restart, `softwareupdate --restart` can take the Mac down before the command returns; the playbook tolerates the dropped connection and waits for the Mac to come back (up to `patch_reboot_timeout`). This path has not been exercised on real hardware yet, so do a first run on one Mac with `--limit`. Security-only mode maps to `softwareupdate --recommended`, the closest thing Apple offers.
+Macs are patched one at a time. When an update needs a restart, `softwareupdate --restart` can take the Mac down before the command returns; the playbook tolerates the dropped connection and waits for the Mac to come back (up to `patch_reboot_timeout`). This path has not been exercised on real hardware yet, so do a first run on one Mac with `--limit`. Security-only mode maps to `softwareupdate --recommended`, the closest thing Apple offers. For the same reason a Mac's count of security updates is the count of recommended ones: an approximation, since `softwareupdate` doesn't say which fix vulnerabilities.
 
 ---
 
@@ -320,9 +320,10 @@ Windows 10 left mainstream support in October 2025; it only gets security update
    Add-LocalGroupMember -Group "Administrators" -Member "ansible_admin"
    ```
 
-2. Enable WinRM over HTTPS: `powershell -ExecutionPolicy Bypass -File scripts\setup_winrm.ps1`. It creates a self-signed listener certificate, enables NTLM/Negotiate, keeps Basic auth **off**, and opens 5986 for Domain/Private profiles.
-3. Store the password with Vault: `ansible-vault encrypt_string 'secret' --name vault_windows_password`.
-4. Test: `ansible win-desktop-01 -m ansible.windows.win_ping`.
+2. Enable WinRM over HTTPS: `powershell -ExecutionPolicy Bypass -File scripts\setup_winrm.ps1 -DnsNames win01,win01.example.lan`, with the names Ansible uses to reach the host (`ansible_host`; default: the computer name; an IP address won't do). It creates a self-signed certificate for those names, enables NTLM/Negotiate, keeps Basic auth **off**, opens 5986 for Domain/Private profiles and exports the certificate, without the private key, to `C:\ProgramData\patch-manager\winrm-<COMPUTER>.pem`.
+3. Copy that `.pem` to the controller as `inventory/winrm-ca/<host>.pem`. The example inventory validates the listener certificate with it (`ansible_winrm_server_cert_validation: validate` and `ansible_winrm_ca_trust_path`). With `ignore`, anyone in the middle of the network can impersonate the host and relay the NTLM exchange.
+4. Store the password with Vault: `ansible-vault encrypt_string 'secret' --name vault_windows_password`.
+5. Test: `ansible win-desktop-01 -m ansible.windows.win_ping`.
 
 In a domain, Kerberos (`pywinrm[kerberos]`) is preferable to NTLM. Ansible also supports managing Windows over OpenSSH, which avoids WinRM altogether.
 
@@ -336,7 +337,7 @@ The playbooks send an HTML summary after each check and each patch run, if enabl
 |----------|---------|
 | `EMAIL_ENABLED` | `true` |
 | `SMTP_HOST` / `SMTP_PORT` | `smtp.example.com` / `587` |
-| `SMTP_SECURE` | `starttls` (or `always`, `never`, `try`) |
+| `SMTP_SECURE` | `starttls` (or `always`, `never`, `try`; with a user, `try` behaves as `starttls`) |
 | `SMTP_USER` / `SMTP_PASSWORD` | |
 
 Docker: set them in `config/.env` (Semaphore forwards them to tasks). Native: `/etc/semaphore/semaphore.env`, then `systemctl restart semaphore`. CLI: export them in your shell.
@@ -471,7 +472,7 @@ Check the routing with `GET /api/info` (authenticated).
 - **Plan patches**: builds a plan for the selected target and options, lists the hosts grouped by risk and shows **Approve / Reject**. An approved plan is one Semaphore run over the whole scope with the same options for every host; the groups only show what is urgent. To patch the critical hosts first, plan them separately (pick the host or group as target). Approving asks for confirmation, starts the Semaphore task and polls it until it finishes.
 - **Refresh host data**: starts the Check Updates template in Semaphore for the selected target.
 - **Email report now**: runs the scheduled analysis and emails it right away. Only shown when email is configured.
-- **Package versions**: "which version of nginx is installed?", "¿está openssh-server instalado en ubuntu_servers?" or `openssl*` with a wildcard. The answer is a host, package and version table built from the data (the model only reads the question, it doesn't write the answer), with the hosts where it is not installed and those without data. It comes from the package inventory that Check Updates keeps (`reports/packages/<host>.json`; turned off with `patch_collect_packages: false`). If you ask for the data "right now", "live" or "ahora", the AI starts the **Package Query** template, waits up to `PACKAGE_QUERY_TIMEOUT` seconds (180 by default) and answers with what the hosts returned; if it doesn't finish in time or the template is missing, it answers from the inventory and says so. It only reads and doesn't go through plan approval. When no package has exactly that name, it shows those that start with it ("python" → `python3`...). Ubuntu and Rocky only; macOS and Windows show up as not checked. Works without an LLM too, with Spanish and English keywords.
+- **Package versions**: "which version of nginx is installed?", "¿está openssh-server instalado en ubuntu_servers?" or `openssl*` with a wildcard. The answer is a host, package and version table built from the data (the model only reads the question, it doesn't write the answer), with the hosts where it is not installed and those without data. It comes from the package inventory that Check Updates keeps (`reports/packages/<host>.json`; turned off with `patch_collect_packages: false`). If you ask for the data "right now", "live" or "ahora", the AI starts the **Package Query** template, waits up to `PACKAGE_QUERY_TIMEOUT` seconds (180 by default; at most `REQUEST_WAIT_MAX`, 270, which stays under nginx's 300 s cut) and answers with what the hosts returned; if it doesn't finish in time or the template is missing, it answers from the inventory and says so. It only reads and doesn't go through plan approval. When no package has exactly that name, it shows those that start with it ("python" → `python3`...). Ubuntu and Rocky only; macOS and Windows show up as not checked. Works without an LLM too, with Spanish and English keywords.
 - **Capabilities**: playbooks declared with a manifest (section 21). Ask for them in the chat by name or by what they do ("are there new Docker images?", "run the docker check"). Read-only ones run when asked; the ones that change something create a plan with **Approve / Reject**, and the card shows the template, scope and values. When you don't ask to run one, the answer comes from its latest reports.
 - Chat: free text. Requests like "patch the web servers, security only, no reboot" produce a plan, never a direct run. The target selector and option checkboxes override what the model extracts.
 
@@ -528,7 +529,7 @@ Usage:
 /patch reject 3f9c1a2b7d4e
 ```
 
-Every request is signature-checked (5-minute window). The endpoint answers within Slack's 3-second limit and posts the result later through the command's `response_url`. Only users in `SLACK_APPROVER_IDS` can approve or reject.
+Every request is signature-checked (5-minute window). The endpoint answers within Slack's 3-second limit and posts the result later through the command's `response_url`. Only users in `SLACK_APPROVER_IDS` can approve or reject. With `SLACK_USER_IDS`, only those users (and the approvers) can use `/patch`; empty, anyone in the workspace who has the command can read the fleet and run read-only checks.
 
 ---
 
@@ -538,7 +539,7 @@ Office 365 connector webhooks (`outlook.office.com/webhook/...`) stopped working
 
 **Notifications**: in the channel, Workflows → "Post to a channel when a webhook request is received". Copy the URL into `TEAMS_WEBHOOK_URL`. The service posts Adaptive Cards in the format that template expects.
 
-**@mentions into the app (optional)**: create an Outgoing Webhook pointing to `https://<host>/ai/api/integrations/teams` and put its security token in `TEAMS_OUTGOING_SECRET`. Requests are HMAC-verified. Teams waits only about 5 seconds, so the endpoint acknowledges immediately and the briefing arrives through the Workflows webhook.
+**@mentions into the app (optional)**: create an Outgoing Webhook pointing to `https://<host>/ai/api/integrations/teams` and put its security token in `TEAMS_OUTGOING_SECRET`. Requests are HMAC-verified. With `TEAMS_USER_IDS` (Entra ID object IDs, `aadObjectId`), only those people can talk to the bot. Teams waits only about 5 seconds, so the endpoint acknowledges immediately and the briefing arrives through the Workflows webhook.
 
 ```ini
 TEAMS_ENABLED=true
@@ -579,7 +580,7 @@ Execution is not a node. `POST /api/plans/{id}/approve` (or `/patch approve` in 
 
 `classify_intent` gets the list of loaded capabilities (name, description, whether they change anything, group and parameters) and can pick the `capability` action. Those with `include_in_analysis: true` add their reports to the `generate_briefing` prompt in **Analyze risk** and in the scheduled analysis.
 
-Without a model, the intent is decided by keywords. Read-only questions ("list pending patches", "which hosts have updates available") are recognised before the bare word "patch", so they don't turn into a plan.
+Without a model, the intent is decided by keywords, in English and Spanish ("actualiza Bluma", "¿qué actualizaciones hay pendientes?", "solo los parches de seguridad", "sin reiniciar"). Read-only questions ("list pending patches", "which hosts have updates available") are recognised before the bare word "patch" or "parche", so they don't turn into a plan, and a negated verb ("don't install, just tell me the risk", "no actualices") is not a request.
 
 Targets that come from the model are validated as Ansible `--limit` expressions against the inventory (known hosts and groups, `!`/`&` prefixes, `*` wildcards). Anything else is dropped with a warning: read-only actions carry on with all hosts, and a patch request gets no plan. The host list of a plan is computed in the same order Ansible uses (plain patterns, then `&`, then `!`).
 
@@ -705,7 +706,7 @@ For every project it:
 
 `up -d` also starts any services of the project that were stopped and applies changes you made to the compose file or its `.env`. If a project uses a file with another name (`docker-compose.prod.yml`), set `COMPOSE_FILE` in its `.env`.
 
-A project that doesn't get there is recorded as `FAILED` and left as it is, with no rollback to the previous image. The playbook moves on to the next project and the host ends red. `docker image prune` only runs on hosts where everything went well, so the previous image is still there if you want to roll back by hand. Before starting it makes sure the `docker` service is running and enabled.
+A project that doesn't get there is recorded as `FAILED` and left as it is, with no rollback to the previous image. The playbook moves on to the next project and the host ends red. The images the run replaced are only removed on hosts where everything went well, so the previous one is still there if you want to roll back by hand. Other dangling images on the host are left alone. Before starting it makes sure the `docker` service is running and enabled.
 
 ```bash
 ansible-playbook playbooks/docker_update.yml                          # every host in docker_hosts
@@ -720,7 +721,7 @@ ansible-playbook playbooks/docker_update.yml --check                  # current 
 | `docker_wait_retries` / `docker_wait_delay` | `20` / `15` | how long to wait for everything to be healthy (tries and seconds) |
 | `docker_settle_seconds` | `20` | second look after that long (`0` turns it off) |
 | `docker_ignore_services` | `[]` | services allowed to be stopped (one-shot jobs) |
-| `docker_prune_dangling` | `true` | prune dangling images when everything went well |
+| `docker_prune_dangling` | `true` | remove the images the run replaced when everything went well |
 | `docker_service_name` / `docker_manage_service` | `docker` / `true` | service name (snap Docker: `snap.docker.dockerd`) or leave it alone |
 
 The result goes to `reports/docker-runs/<host>.json`: updated images, the state of each container and, on failure, the reason. In Semaphore, create a template with `playbooks/docker_update.yml` and the same inventory. It can be scheduled like the others.
@@ -774,7 +775,7 @@ limit_group: docker_hosts       # group it may target; required with changes
 params: {}                      # extra vars the AI may set (see below)
 run:
   wait: true                    # read-only: wait and answer from the new reports
-  timeout: 300                  # seconds, 10 to 3600
+  timeout: 300                  # seconds, 10 to 3600 (a request stops waiting at REQUEST_WAIT_MAX, 270)
   on_request: false             # read-only: true = runs on any request
 reports:
   path: docker-checks/{host}.json   # relative to REPORTS_PATH, with {host}
@@ -805,7 +806,7 @@ params:
 
 - `default` is sent even when the AI doesn't mention it.
 - `required: true`: when the value is missing the request is refused without calling Semaphore. Not combined with `default`.
-- `string` needs a `pattern`, which must match the whole value. There is no free text.
+- `string` needs a `pattern`, which must match the whole value. There is no free text. A pattern over 200 characters, or with a quantified group repeated without a bound (`(a+)+`, `(\w*)*`), is refused: Python's engine can take exponential time on it and block the service. Bounded repeats (`(\d+\.){3}`) are fine.
 - No value may contain `{{`, `{%` or `{#`, whatever the pattern allows: Ansible renders those templates on the controller when the variable is used, before the playbook can validate it.
 - A parameter that is not in the manifest is dropped with a warning; an invalid value stops the run.
 - Names starting with `ansible_` and Ansible magic variables (`hostvars`, `groups`, `playbook_dir`...) are refused when the manifest is loaded.
@@ -828,14 +829,16 @@ Two playbooks for the hosts in the group `ispconfig_servers` (still in `ubuntu_s
 2. Downloads the tar.gz of the published version and prepares the answers file. Nothing has changed so far: a failure here leaves nothing to restore.
 3. Takes an LXD snapshot when the host has `lxd_host` (below).
 4. Runs `php -q update.php --autoinstall=<file>`, with a time limit of `ispconfig_update_timeout` seconds (1800 by default).
-5. Checks that the new version is installed and that what worked before still does: a service that was active and no longer is, no php-fpm where there was one, or the panel or a site that answered without a 5xx and now gives a 5xx or nothing. Sites are requested from 127.0.0.1 following redirects, so one that sends everything to https is checked over https too. A site that already failed before doesn't count.
+5. Checks that the new version is installed and that what worked before still does: a systemd unit that fails and didn't before, a service that was active and no longer is, no php-fpm where there was one, or the panel or a site that answered without a 5xx and now gives a 5xx or nothing. If something is wrong, it waits `post_recheck_delay` seconds (60) and looks again before calling it broken, so a service still starting is no reason to restore. Sites are requested from 127.0.0.1 following redirects, so one that sends everything to https is checked over https too. A site that already failed before doesn't count.
 6. If anything fails after the snapshot, restores it.
 
 If a host fails, the run stops there and doesn't go on with the others.
 
 The result goes to `reports/ispconfig-runs/<host>.json` (`updated`, `current`, `check_only`, `refused`, `failed`, `error`), with the end of the updater output and whether it was restored.
 
-**The answers.** By default they are those of the interactive updater (`ispconfig_update.sh`) when you press Enter at every prompt: backup yes, reconfigure permissions in the master database no, reconfigure services yes, same panel port, no new panel certificate, reconfigure crontab yes. To change some, set `ispconfig_update_answers` in the inventory with just those keys (e.g. `{reconfigure_services: false}`): they are merged over the defaults. The file is built on the host from the sample that comes in the tar.gz itself (`docs/autoinstall_samples/autoinstall.ini.sample`): every key of the sample, each yes/no spelled as the sample spells it (`yes`/`no` or `y`/`n`), and an answer for a key the sample doesn't have stops the run. That is on purpose: with a missing key or a value it doesn't expect, `update.php` waits for an answer that never comes (ISPConfig issue 6601). The MariaDB root password goes as `default`, so `update.php` reads it from `server/lib/mysql_clientdb.conf` and it never leaves the host.
+**The answers.** By default they are those of the interactive updater (`ispconfig_update.sh`) when you press Enter at every prompt: backup yes, reconfigure permissions in the master database no, reconfigure services yes, same panel port, no new panel certificate, reconfigure crontab yes. To change some, set `ispconfig_update_answers` in the inventory with just those keys (e.g. `{reconfigure_services: false}`): they are merged over the defaults. The file is built on the host from the sample that comes in the tar.gz itself (`docs/autoinstall_samples/autoinstall.ini.sample`): every key of the sample, each yes/no spelled as the sample spells it (`yes`/`no` or `y`/`n`), and an answer for a key the sample doesn't have stops the run. That is on purpose: with a missing key or a value it doesn't expect, `update.php` waits for an answer that never comes (ISPConfig issue 6601). The MariaDB root password goes as `default`, so `update.php` reads it from `server/lib/mysql_clientdb.conf` and it never leaves the host. A value with `;`, `#`, quotes, `=`, brackets or leading/trailing spaces is refused, because it would change the line in the file. The file is not written to the task output (Semaphore keeps it), in case an answer holds a password.
+
+**Integrity.** We found no checksums published by ISPConfig: the tar.gz relies on TLS to ispconfig.org. For more, pin each version's checksum yourself after checking it (`ispconfig_sha256: {"3.3.3p2": "<sha256>"}`) and, to make it mandatory, `ispconfig_require_sha256: true`; then a version without one is not installed.
 
 ```bash
 ansible-playbook playbooks/ispconfig_check.yml
@@ -859,7 +862,7 @@ Check Updates asks each Ubuntu host with `do-release-upgrade --check-dist-upgrad
 5. `do-release-upgrade -f DistUpgradeViewNonInteractive`, with a time limit of `patch_release_upgrade_timeout` seconds (7200 by default).
 6. Reboots and checks that the offered release is running.
 7. On hosts in `ispconfig_servers`, reinstalls ISPConfig reconfiguring the services, as a new release needs.
-8. Checks that no new unit fails and that the web stack answers as before.
+8. Checks that no new unit fails and that the web stack answers as before; if not, looks again `post_recheck_delay` seconds later (60).
 9. If anything fails, keeps the end of `/var/log/dist-upgrade/main.log` in the report and restores the snapshot.
 
 Third-party repositories are disabled by `do-release-upgrade`, as always. The report (`reports/release-upgrades/<host>.json`) lists in `disabled_sources` the ones it marked as disabled in this run (those already disabled before are left out), and they stay so until you turn them back on for the new release.
@@ -924,7 +927,7 @@ patch_excluded_packages:
   - kernel*
 ```
 
-On Ubuntu, `patch_excluded_packages` puts packages on dpkg hold (undo with `apt-mark unhold <pkg>`).
+On Ubuntu, `patch_excluded_packages` puts packages on dpkg hold and records it in `/var/lib/patch-manager/held-packages` on the host. Take a package off the list and the next run releases it; holds set by hand are never touched. Those left by versions before 1.4.1 are not recorded: release them once with `apt-mark unhold <pkg>`. On Rocky the exclusion is `dnf --exclude` and lasts only for the run.
 
 Use `ansible_facts['...']` in new playbooks; the old injected `ansible_*` fact variables are deprecated since ansible-core 2.20 and this repository disables them in `ansible.cfg`.
 
@@ -975,14 +978,16 @@ maintenance_window_days: [5, 6]   # 0=Monday ... 6=Sunday
 
 - **Dashboard/API auth**: HTTP Basic or bearer token, compared in constant time. Ten failed logins from one address within five minutes get that address a 429 for the rest of the window (in-process brake; add network restrictions in nginx if the dashboard is reachable from untrusted networks). nginx passes the service only the address it sees, never the client's `X-Forwarded-For` header. If another proxy in front does not keep the source address (the LXD proxy device, section 4.1), all clients count as one. The service refuses to start without `APP_AUTH_PASSWORD` (or with a placeholder/short one). `APP_AUTH_DISABLED=true` exists for local development only.
 - **CSRF**: browser POSTs must carry `X-Requested-With: patch-ai`, which a cross-site form can't add.
-- **Human approval**: the agent can only create plans. Execution uses the stored plan parameters, records who approved it (structlog `audit` logger) and can't be triggered by the LLM.
+- **Human approval**: the agent can only create plans. Execution uses the stored plan parameters, records who approved it (structlog `audit` logger) and can't be triggered by the LLM. On approval the limit is resolved again against the inventory: if it now covers hosts the plan didn't list (the inventory changed meanwhile), the plan is refused.
 - **Input to Ansible**: the limit goes to Semaphore's `limit` field, extra vars to `environment` as JSON, and the limit is validated against the inventory. Nothing from the user or the model is concatenated into a command line. The package name of a live query is validated with the same pattern by the service and by `package_query.yml` (letters, digits, `+ . _ - *`) and reaches `dpkg-query`/`rpm` as an argument, with no shell; package lists are never sent to the LLM.
 - **Webhooks**: Slack signatures (with replay window) and Teams HMAC are mandatory when the integration is enabled; disabled integrations return 404.
 - **Browser hardening**: strict CSP (`script-src 'self'`, no inline handlers), `X-Frame-Options: DENY`, `nosniff`, `no-store` on API responses. The markdown renderer escapes HTML before formatting.
 - **SSH host keys**: `host_key_checking = True` with `StrictHostKeyChecking=accept-new`: first contact is trusted and remembered, a changed key fails the run. Pre-seed `known_hosts` if you want stricter control.
 - **Secrets on disk**: `ai.env`, `.env`, `/etc/semaphore/config.json` are 0600/0640. The AI container doesn't get `config/` at all.
+- **Reports**: they hold package lists and host names. In the native install directories are 2750 and files 0640, group `patchreports` (`patch_report_dir_mode`, `patch_report_file_mode`); `install.sh` fixes those left by earlier versions. In Docker they stay 0755/0644 inside the volume, as patch-ai runs with another uid.
+- **Client address in Docker**: patch-ai only takes `X-Forwarded-For` from nginx's fixed address (`PATCH_PROXY_IP`, in a fixed subnet `PATCH_NET_SUBNET`), so another container on `patch-net` can't pick its address to get around the failed-login throttle.
 - **LLM privacy**: prompts contain your message, host names, groups, OS versions, update counts and CVE IDs. No IPs, package lists, credentials or keys. Use a local model if host names are sensitive, or use OpenRouter with `data_collection: deny`.
-- **AI service email**: the subject only carries counts, no host names. The LLM briefing is escaped before it is turned into HTML. With `SMTP_USER` and `SMTP_SECURE=never` the password travels in clear; the service logs a warning at startup.
+- **AI service email**: the subject only carries counts, no host names. The LLM briefing is escaped before it is turned into HTML. With `SMTP_USER` and `SMTP_SECURE=never` the password travels in clear; the service logs a warning at startup. With `SMTP_SECURE=try` and a user, if the server offers no STARTTLS (or someone in the middle strips the offer) there is no login and the mail fails; the playbooks' emails do the same. Only `never` sends the password in clear, and it has to be asked for.
 - **Capabilities**: the model only picks a loaded capability, the target and parameter values. Template, group, report path and allowed parameters come from the manifest, which the service can't write (file and directory owned by root or the service user, not writable by group or others, no symlinks). `ansible_*` and Ansible magic variables are refused, because as extra vars they could change the interpreter or the shell used on the hosts. Reports are read only inside `REPORTS_PATH`, with a size cap, and reach the model as host data, with the instruction to ignore anything that looks like an order. Capabilities that change something only create plans, and the manifest is checked again on approval.
 - **Semaphore templates**: looked up by exact name; two templates with the same name are an error, not a coin toss.
 - **Semaphore install**: `install.sh` checks the `.deb` SHA-256 against values pinned in the script for the default version; with another `SEMAPHORE_VERSION`, against that release's checksums file (which catches a corrupt download, not a tampered release).
@@ -1056,7 +1061,7 @@ Apple silicon without `patch_macos_update_user`/password (section 8).
 `EMAIL_ENABLED=true`, SMTP variables visible to the Ansible process (Docker: `config/.env`; native: `/etc/semaphore/semaphore.env`), `community.general` installed.
 
 **The AI report doesn't arrive**
-Press **Email report now**: if it fails, the dashboard shows the SMTP server's error (port, TLS, a relay that refuses the sender). `GET /api/info` gives the next run and the outcome of the last one; the `patch-ai` log has `report_email_sent` or `auto_analysis_failed`. With `SMTP_SECURE=starttls` and a server without STARTTLS, sending fails on purpose: use `try` or `never` for an internal relay.
+Press **Email report now**: if it fails, the dashboard shows the SMTP server's error (port, TLS, a relay that refuses the sender). `GET /api/info` gives the next run and the outcome of the last one; the `patch-ai` log has `report_email_sent` or `auto_analysis_failed`. With `SMTP_SECURE=starttls` and a server without STARTTLS, sending fails on purpose: use `try` or `never` for an internal relay. With a user and password, `try` also fails without STARTTLS (it won't send the password in clear); only `never` allows it.
 
 **nginx 502**
 Upstream not ready yet or crashed: `docker compose logs semaphore patch-ai`, or `systemctl status semaphore patch-ai`.
@@ -1076,6 +1081,8 @@ ruff check app tests
 ansible-lint playbooks inventory
 ansible-playbook --syntax-check playbooks/*.yml
 ```
+
+**Dependencies.** `requirements.txt` has the version ranges; `requirements.lock`, the exact versions the tests pass with (Python 3.12 and 3.13), with each file's hash. `install.sh` and the Dockerfile install from the lock with `pip install --require-hashes`; if the lock doesn't fit the system's Python, `install.sh` warns and uses `requirements.txt`. How to regenerate it after testing newer versions is in the file's header.
 
 Run the service locally:
 
