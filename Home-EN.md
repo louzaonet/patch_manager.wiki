@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.3.1 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.4.0 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -616,7 +616,7 @@ Worth knowing:
 - **Kernel**: what counts is the running kernel, not the installed one. A fixed kernel waiting for a reboot still adds its CVEs until the host reboots. It is only checked on hosts that have that kernel's `linux-image` installed. An LXD container sees its host's kernel in `uname`, and those CVEs go to the LXD host, not to each container. If the running kernel is from a series the release's OVAL data doesn't know, the host gets the factor "Running kernel not covered by Canonical's CVE data" instead of being called clean.
 - **Delay**: the OVAL data is not real time; each file carries the time Canonical generated it (`cve_data_at`). An update published later shows up in `security_without_notice` until a newer file arrives. Updates from the security pocket that fix no CVE, such as `tzdata` or some `-dev` packages, show up there too.
 - **Severity**: when the NVD has no score for an Ubuntu CVE, the score uses the lowest CVSS of the band for Canonical's priority: critical 9.0, high 7.0, medium 4.0, low 0.1.
-- **Ubuntu Pro**: CVEs in `cves_pro_only` can't be fixed with `apt` without a subscription. They show up as a factor and in the notes, and only raise the score when one is in KEV.
+- **Ubuntu Pro**: CVEs in `cves_pro_only` can't be fixed with `apt` without a subscription. They show up as a factor, marked "(not scored)" when none is in KEV, and in the notes; they only raise the score when one is in KEV.
 - **No fix yet**: not part of the risk score, since patching doesn't remove them. The briefing gives them a section, KEV ones first. Medium and low ones only appear as counts.
 
 ### Score
@@ -817,6 +817,88 @@ params:
 
 **Rejected manifests.** A manifest is not loaded, and shows up in `GET /api/capabilities` with the reason, when it doesn't match the schema, when the file or the directory is writable by group or others, when it is a symlink, or when its owner is neither root nor the service user. That way the service can't add capabilities to itself. In Docker, mount the directory into the AI container (commented line in `docker/docker-compose.yml`) with root-owned files. With several uvicorn workers, `reload` only reloads the worker that handles the request; restart the service in that case.
 
+### Updating ISPConfig
+
+Two playbooks for the hosts in the group `ispconfig_servers` (still in `ubuntu_servers` too):
+
+- `playbooks/ispconfig_check.yml` compares `ISPC_APP_VERSION` with the version file the ISPConfig updater itself reads (`https://www.ispconfig.org/downloads/ispconfig3_version.txt`) and writes `reports/ispconfig-checks/<host>.json` with `installed`, `latest`, `state` (`older`, `same` or `newer`) and `update_available`. It changes nothing.
+- `playbooks/ispconfig_update.yml` updates, one host at a time:
+
+1. Reads the state of the web stack: Apache, nginx, MariaDB/MySQL active, how many `php*-fpm` run, the HTTP code of the panel and of each `ServerName` in `sites-enabled` (with `curl --resolve` against 127.0.0.1).
+2. Downloads the tar.gz of the published version and prepares the answers file. Nothing has changed so far: a failure here leaves nothing to restore.
+3. Takes an LXD snapshot when the host has `lxd_host` (below).
+4. Runs `php -q update.php --autoinstall=<file>`, with a time limit of `ispconfig_update_timeout` seconds (1800 by default).
+5. Checks that the new version is installed and that what worked before still does: a service that was active and no longer is, no php-fpm where there was one, or the panel or a site that answered without a 5xx and now gives a 5xx or nothing. Sites are requested from 127.0.0.1 following redirects, so one that sends everything to https is checked over https too. A site that already failed before doesn't count.
+6. If anything fails after the snapshot, restores it.
+
+If a host fails, the run stops there and doesn't go on with the others.
+
+The result goes to `reports/ispconfig-runs/<host>.json` (`updated`, `current`, `check_only`, `refused`, `failed`, `error`), with the end of the updater output and whether it was restored.
+
+**The answers.** By default they are those of the interactive updater (`ispconfig_update.sh`) when you press Enter at every prompt: backup yes, reconfigure permissions in the master database no, reconfigure services yes, same panel port, no new panel certificate, reconfigure crontab yes. To change some, set `ispconfig_update_answers` in the inventory with just those keys (e.g. `{reconfigure_services: false}`): they are merged over the defaults. The file is built on the host from the sample that comes in the tar.gz itself (`docs/autoinstall_samples/autoinstall.ini.sample`): every key of the sample, each yes/no spelled as the sample spells it (`yes`/`no` or `y`/`n`), and an answer for a key the sample doesn't have stops the run. That is on purpose: with a missing key or a value it doesn't expect, `update.php` waits for an answer that never comes (ISPConfig issue 6601). The MariaDB root password goes as `default`, so `update.php` reads it from `server/lib/mysql_clientdb.conf` and it never leaves the host.
+
+```bash
+ansible-playbook playbooks/ispconfig_check.yml
+ansible-playbook playbooks/ispconfig_update.yml --limit web-01
+ansible-playbook playbooks/ispconfig_update.yml --limit web-01 -e ispconfig_force=true   # reinstall the same version
+ansible-playbook playbooks/ispconfig_update.yml --check                                 # versions only
+```
+
+With an ISPConfig newer than the published one (a development version) it refuses to update. In a multiserver setup the master goes first: run it with `--limit`.
+
+### Moving to a new Ubuntu release
+
+Check Updates asks each Ubuntu host with `do-release-upgrade --check-dist-upgrade-only` which release it can move to and puts it in the report as `release_upgrade_to` (e.g. `26.04.1 LTS`), or `release_check_error` when it couldn't tell. It follows each host's `/etc/update-manager/release-upgrades` (`Prompt=lts` on an LTS server). From one LTS to the next it is only offered once the first point release (the `.1`) is out. It doesn't count in the risk score; the AI mentions it and the email shows it in the notes. Turn it off with `patch_release_check: false`.
+
+`playbooks/release_upgrade.yml` makes the move, one host at a time and one jump per run (22.04 to 26.04 is two runs):
+
+1. Refuses when the host is blocked (below) or the offer isn't an LTS (`patch_release_upgrade_interim: true` to allow it).
+2. Installs the pending updates of the current release and reboots if needed, as `do-release-upgrade` requires.
+3. Notes the systemd units that already failed and the state of the web stack.
+4. LXD snapshot.
+5. `do-release-upgrade -f DistUpgradeViewNonInteractive`, with a time limit of `patch_release_upgrade_timeout` seconds (7200 by default).
+6. Reboots and checks that the offered release is running.
+7. On hosts in `ispconfig_servers`, reinstalls ISPConfig reconfiguring the services, as a new release needs.
+8. Checks that no new unit fails and that the web stack answers as before.
+9. If anything fails, keeps the end of `/var/log/dist-upgrade/main.log` in the report and restores the snapshot.
+
+Third-party repositories are disabled by `do-release-upgrade`, as always. The report (`reports/release-upgrades/<host>.json`) lists in `disabled_sources` the ones it marked as disabled in this run (those already disabled before are left out), and they stay so until you turn them back on for the new release.
+
+**Hosts blocked by default:**
+
+| Case | To allow it |
+|------|-------------|
+| `patch_reboot_blocked: true` (LXD hosts, VMs) | `-e patch_reboot_blocked=false` for that run |
+| hosts in `ispconfig_servers` | `patch_release_upgrade_blocked: false` on the host |
+| `patch_release_upgrade_blocked: true` | remove it |
+| no `lxd_host`: no snapshot to go back to | `patch_release_upgrade_without_snapshot: true` |
+| more than one host in the run (`--check` is not affected) | `--limit` to one host, or `patch_release_upgrade_many: true` |
+
+The last one is for approved plans: a plan for a whole group doesn't upgrade all its hosts in a row. With `patch_release_upgrade_many: true` they go one at a time and the run stops at the first one that fails.
+
+On an ISPConfig host the new Ubuntu release brings another PHP. After the move, check the PHP paths in ISPConfig (System > Server Config). If the sites stop answering, the run restores the snapshot.
+
+```bash
+ansible-playbook playbooks/release_upgrade.yml --limit web-01 --check   # what it would do, changes nothing
+ansible-playbook playbooks/release_upgrade.yml --limit web-01
+```
+
+### LXD snapshots
+
+`ispconfig_update.yml` and `release_upgrade.yml` take a snapshot before changing anything when the host has `lxd_host` in the inventory: the inventory name of the LXD host it runs on, which Ansible reaches over SSH with sudo. `lxd_instance` is the container's LXD name when it isn't the inventory name in lowercase.
+
+```yaml
+ispconfig_servers:
+  hosts:
+    web-01:
+      lxd_host: lxd-host-01
+      lxd_instance: web01
+```
+
+The snapshot is named `patchmgr-ispconfig-<date>` or `patchmgr-release-<date>`. If the run fails after the snapshot, the container is stopped by force, put back to the snapshot and started, and whatever was written since the snapshot is lost. If it goes well, the older snapshots of the same kind are deleted and the last one stays. Snapshots with other names are never touched. `lxc` is looked up in `/snap/bin` first. With ZFS, LXD only restores the most recent snapshot (unless `zfs.remove_snapshots`): if another one was taken between the snapshot and the failure (a scheduled one, say), the restore fails and the report says so in `restore_error`.
+
+The three capabilities have example manifests in `config/capabilities.d.example/`: `ispconfig_check` (read-only, goes into the scheduled analysis), `ispconfig_update` and `release_upgrade` (need approval). Semaphore templates: "ISPConfig Check" (schedule it like Check Updates), "ISPConfig Update" and "Release Upgrade", all three with "allow overriding the limit".
+
 ### Other playbooks
 
 Add a playbook under `playbooks/` and a template in Semaphore:
@@ -933,6 +1015,12 @@ The container uses macvlan (section 4.1).
 
 **"Missing sudo password" on a host that has the sudoers file**
 Run `sudo visudo -c` on that host. If it says `/etc/sudoers.d` belongs to a uid such as 100000, sudo ignores the directory. It happens in LXD containers copied from another host with a different user mapping: some system files keep a shifted uid. Fix the owner of `/etc/sudoers.d` and its contents (`chown root:root`), and look for more (`find / -xdev -uid +99999`) before changing anything in bulk, ideally after taking a snapshot of the container.
+
+**ISPConfig Update ends with "Timeout exceeded"**
+`update.php` waited for an answer, nearly always a new question of that version that the answers file doesn't cover. The container was restored if it had `lxd_host`. Run `ispconfig_update.sh` by hand on that host to see the question, and add it to `ispconfig_update_answers` with the key the version's `docs/autoinstall_samples/autoinstall.ini.sample` uses.
+
+**`release_check_error` in the Ubuntu reports**
+"could not reach the Ubuntu release list": the host can't reach `changelogs.ubuntu.com` (proxy, firewall). "do-release-upgrade not installed": install `ubuntu-release-upgrader-core`, or set `patch_release_check: false` on that host.
 
 **Approve fails with "does not allow overriding the limit"**
 Enable the limit override option in the Apply Patches template (section 5). The service checks this because Semaphore would otherwise run the plan on all hosts.

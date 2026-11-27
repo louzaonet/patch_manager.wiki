@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.3.1 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.4.0 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -616,7 +616,7 @@ Cosas que conviene saber:
 - **Kernel**: cuenta el que corre, no el instalado. Un kernel corregido que espera reinicio sigue sumando sus CVE hasta que se reinicia. Solo se mira en hosts que tienen instalado el `linux-image` de ese kernel. Un contenedor LXD ve en `uname` el kernel del host, y esos CVE se le asignan al host LXD, no a cada contenedor. Si el kernel en marcha es de una serie que el OVAL de esa versión no conoce, el host sale con el factor "Running kernel not covered by Canonical's CVE data" en lugar de darlo por limpio.
 - **Retraso**: el OVAL no se genera en tiempo real; cada fichero lleva la hora a la que lo generó Canonical (`cve_data_at`). Una actualización publicada después sale en `security_without_notice` hasta que llega un fichero nuevo. Ahí aparecen también las del pocket de seguridad que no corrigen ningún CVE, como `tzdata` o algunos paquetes `-dev`.
 - **Gravedad**: si NVD no tiene nota de un CVE de Ubuntu, la puntuación usa la nota más baja del tramo de CVSS de la prioridad de Canonical: crítica 9.0, alta 7.0, media 4.0, baja 0.1.
-- **Ubuntu Pro**: los CVE de `cves_pro_only` no se arreglan con `apt` sin suscripción. Salen como factor y en las notas, y solo suben la nota si alguno está en KEV.
+- **Ubuntu Pro**: los CVE de `cves_pro_only` no se arreglan con `apt` sin suscripción. Salen como factor, marcado "(not scored)" si ninguno está en KEV, y en las notas; solo suben la nota si alguno está en KEV.
 - **Sin corrección**: no entran en la nota de riesgo, porque parchear no los quita. El informe les dedica una sección, con los que están en KEV primero. Los de prioridad media y baja solo salen como recuento.
 
 ### Puntuación
@@ -817,6 +817,88 @@ params:
 
 **Manifiestos rechazados.** Un manifiesto no se carga, y aparece en `GET /api/capabilities` con el motivo, si no cumple el esquema, si el fichero o el directorio se pueden escribir por el grupo u otros, si es un enlace simbólico o si su dueño no es root ni el usuario del servicio. Así el servicio no puede añadirse capacidades a sí mismo. En Docker, monta el directorio en el contenedor de IA (línea comentada en `docker/docker-compose.yml`) con ficheros de root. Con varios procesos de uvicorn, `reload` solo recarga el que atiende la petición; en ese caso reinicia el servicio.
 
+### Actualizar ISPConfig
+
+Dos playbooks para los hosts del grupo `ispconfig_servers` (que siguen también en `ubuntu_servers`):
+
+- `playbooks/ispconfig_check.yml` compara `ISPC_APP_VERSION` con el fichero de versión que lee el propio actualizador de ISPConfig (`https://www.ispconfig.org/downloads/ispconfig3_version.txt`) y deja `reports/ispconfig-checks/<host>.json` con `installed`, `latest`, `state` (`older`, `same` o `newer`) y `update_available`. No cambia nada.
+- `playbooks/ispconfig_update.yml` actualiza, un host cada vez:
+
+1. Lee el estado de la pila web: Apache, nginx, MariaDB/MySQL activos, cuántos `php*-fpm` corren, el código HTTP del panel y el de cada `ServerName` de `sites-enabled` (con `curl --resolve` contra 127.0.0.1).
+2. Descarga el tar.gz de la versión publicada y prepara el fichero de respuestas. Hasta aquí no cambia nada: si falla, no hay nada que restaurar.
+3. Hace una snapshot LXD si el host tiene `lxd_host` (más abajo).
+4. Ejecuta `php -q update.php --autoinstall=<fichero>`, con un tiempo máximo de `ispconfig_update_timeout` segundos (1800 por defecto).
+5. Comprueba que la versión instalada es la nueva y que lo que funcionaba antes funciona ahora: un servicio que estaba activo y ya no lo está, ningún php-fpm cuando antes había, o el panel o una web que respondían sin 5xx y ahora dan 5xx o nada. Las webs se piden a 127.0.0.1 siguiendo las redirecciones, así que una que manda todo a https se comprueba también por https. Una web que ya fallaba antes no cuenta.
+6. Si algo falla después de la snapshot, la restaura.
+
+Si un host falla, la ejecución se para ahí y no sigue con los demás.
+
+El resultado queda en `reports/ispconfig-runs/<host>.json` (`updated`, `current`, `check_only`, `refused`, `failed`, `error`), con el final de la salida del actualizador y si se restauró.
+
+**Las respuestas.** Por defecto son las del actualizador interactivo (`ispconfig_update.sh`) cuando se pulsa Intro en todas: copia de seguridad sí, reconfigurar permisos en la base de datos maestra no, reconfigurar servicios sí, mismo puerto del panel, sin certificado nuevo del panel, reconfigurar crontab sí. Para cambiar alguna, pon en el inventario `ispconfig_update_answers` solo con esas claves (por ejemplo `{reconfigure_services: false}`): se mezclan con las de por defecto. El fichero se genera en el host a partir del ejemplo que trae el propio tar.gz (`docs/autoinstall_samples/autoinstall.ini.sample`): salen todas sus claves, cada sí/no con la forma que usa el ejemplo (`yes`/`no` o `y`/`n`), y una respuesta para una clave que el ejemplo no tiene detiene la ejecución. Es a propósito: con una clave que falta o un valor que no espera, `update.php` se queda esperando una respuesta que no llega (incidencia 6601 de ISPConfig). La contraseña de root de MariaDB va como `default`, así que `update.php` la lee de `server/lib/mysql_clientdb.conf` y no sale del host.
+
+```bash
+ansible-playbook playbooks/ispconfig_check.yml
+ansible-playbook playbooks/ispconfig_update.yml --limit web-01
+ansible-playbook playbooks/ispconfig_update.yml --limit web-01 -e ispconfig_force=true   # reinstala la misma versión
+ansible-playbook playbooks/ispconfig_update.yml --check                                 # solo versiones
+```
+
+Con un ISPConfig más nuevo que el publicado (una versión de desarrollo) se niega a actualizar. En un multiservidor hay que actualizar primero el maestro: lánzalo con `--limit`.
+
+### Cambiar de versión de Ubuntu
+
+Check Updates pregunta a cada host Ubuntu con `do-release-upgrade --check-dist-upgrade-only` a qué versión puede ir y lo deja en el informe como `release_upgrade_to` (por ejemplo `26.04.1 LTS`), o `release_check_error` si no pudo saberlo. Sigue lo que diga `/etc/update-manager/release-upgrades` en cada host (`Prompt=lts` en un servidor LTS). De una LTS a la siguiente solo se ofrece cuando ha salido la primera versión de mantenimiento (la `.1`). No puntúa en el riesgo; la IA lo menciona y el correo lo pone en las notas. Se desactiva con `patch_release_check: false`.
+
+`playbooks/release_upgrade.yml` hace el salto, un host cada vez y uno por ejecución (de 22.04 a 26.04 son dos ejecuciones):
+
+1. Se niega si el host está bloqueado (abajo) o si lo que se ofrece no es una LTS (`patch_release_upgrade_interim: true` para permitirlo).
+2. Instala las actualizaciones pendientes de la versión actual y reinicia si hace falta, porque `do-release-upgrade` lo exige.
+3. Anota las unidades de systemd que ya fallaban y el estado de la pila web.
+4. Snapshot LXD.
+5. `do-release-upgrade -f DistUpgradeViewNonInteractive`, con un tiempo máximo de `patch_release_upgrade_timeout` segundos (7200 por defecto).
+6. Reinicia y comprueba que corre la versión ofrecida.
+7. En hosts de `ispconfig_servers`, reinstala ISPConfig reconfigurando los servicios, como hace falta tras un cambio de versión.
+8. Comprueba que no falla ninguna unidad nueva y que la pila web responde como antes.
+9. Si algo falla, guarda el final de `/var/log/dist-upgrade/main.log` en el informe y restaura la snapshot.
+
+Los repositorios de terceros los desactiva `do-release-upgrade`, como siempre. El informe (`reports/release-upgrades/<host>.json`) lista en `disabled_sources` los que ha marcado como desactivados en esta ejecución (los que ya lo estaban antes no salen), y se quedan así hasta que tú los vuelvas a activar para la versión nueva.
+
+**Hosts bloqueados por defecto:**
+
+| Caso | Para permitirlo |
+|------|-----------------|
+| `patch_reboot_blocked: true` (hosts LXD, VM) | `-e patch_reboot_blocked=false` en esa ejecución |
+| hosts de `ispconfig_servers` | `patch_release_upgrade_blocked: false` en el host |
+| `patch_release_upgrade_blocked: true` | quitarlo |
+| sin `lxd_host`: no hay snapshot a la que volver | `patch_release_upgrade_without_snapshot: true` |
+| más de un host en la ejecución (no afecta a `--check`) | `--limit` a un host, o `patch_release_upgrade_many: true` |
+
+El último caso es para los planes aprobados: un plan para un grupo entero no actualiza todos sus hosts seguidos. Con `patch_release_upgrade_many: true` van de uno en uno y la ejecución se para en el primero que falle.
+
+En un host ISPConfig, la versión nueva de Ubuntu trae otro PHP. Después del salto revisa las rutas de PHP en ISPConfig (Sistema > Configuración del servidor). Si las webs dejan de responder, la ejecución restaura la snapshot.
+
+```bash
+ansible-playbook playbooks/release_upgrade.yml --limit web-01 --check   # qué haría, sin cambiar nada
+ansible-playbook playbooks/release_upgrade.yml --limit web-01
+```
+
+### Snapshots LXD
+
+`ispconfig_update.yml` y `release_upgrade.yml` hacen una snapshot antes de cambiar nada si el host tiene `lxd_host` en el inventario: el nombre de inventario del host LXD donde corre, al que Ansible llega por SSH con sudo. `lxd_instance` es el nombre del contenedor en LXD si no es el de inventario en minúsculas.
+
+```yaml
+ispconfig_servers:
+  hosts:
+    web-01:
+      lxd_host: lxd-host-01
+      lxd_instance: web01
+```
+
+La snapshot se llama `patchmgr-ispconfig-<fecha>` o `patchmgr-release-<fecha>`. Si la ejecución falla después de la snapshot, el contenedor se para a la fuerza, vuelve a la snapshot y arranca, y se pierde lo que se haya escrito desde que se hizo. Si va bien, se borran las snapshots anteriores del mismo tipo y se queda la última. Las snapshots con otros nombres no se tocan. `lxc` se busca primero en `/snap/bin`. Con ZFS, LXD solo restaura la snapshot más reciente (salvo `zfs.remove_snapshots`): si entre la snapshot y el fallo se ha hecho otra (una programada, por ejemplo), la restauración falla y el informe lo dice en `restore_error`.
+
+Las tres capacidades tienen manifiesto de ejemplo en `config/capabilities.d.example/`: `ispconfig_check` (solo lectura, entra en el análisis programado), `ispconfig_update` y `release_upgrade` (con aprobación). Plantillas de Semaphore: "ISPConfig Check" (prográmala como Check Updates), "ISPConfig Update" y "Release Upgrade", las tres con la opción de sobrescribir el límite.
+
 ### Otros playbooks
 
 Añade un playbook en `playbooks/` y una plantilla en Semaphore:
@@ -933,6 +1015,12 @@ El contenedor usa macvlan (sección 4.1).
 
 **"Missing sudo password" en un host que sí tiene el sudoers**
 Mira `sudo visudo -c` en ese host. Si dice que `/etc/sudoers.d` es de un uid como 100000, sudo ignora la carpeta. Pasa en contenedores LXD copiados desde otro host con otro mapeo de usuarios: hay ficheros del sistema con el uid desplazado. Corrige el propietario de `/etc/sudoers.d` y de lo que contiene (`chown root:root`) y revisa si hay más (`find / -xdev -uid +99999`) antes de cambiar nada en bloque, mejor con una instantánea del contenedor hecha antes.
+
+**ISPConfig Update termina con "Timeout exceeded"**
+`update.php` se quedó esperando una respuesta, casi siempre por una pregunta nueva de esa versión que el fichero de respuestas no contesta. El contenedor se restauró si tenía `lxd_host`. Lanza `ispconfig_update.sh` a mano en ese host para ver la pregunta y añádela a `ispconfig_update_answers` con la clave que use el ejemplo `docs/autoinstall_samples/autoinstall.ini.sample` de esa versión.
+
+**`release_check_error` en los informes de Ubuntu**
+"could not reach the Ubuntu release list": el host no llega a `changelogs.ubuntu.com` (proxy, cortafuegos). "do-release-upgrade not installed": instala `ubuntu-release-upgrader-core`, o pon `patch_release_check: false` en ese host.
 
 **La aprobación falla con "does not allow overriding the limit"**
 Activa la opción de sobrescribir el límite en la plantilla Apply Patches (sección 5). El servicio lo comprueba porque, si no, Semaphore ejecutaría el plan en todos los hosts.
