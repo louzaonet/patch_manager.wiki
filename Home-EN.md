@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.4.1 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.4.2 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -262,7 +262,7 @@ ssh-copy-id -i ~/.ssh/ansible_key.pub ansible@<host>
 
 Add the host under `ubuntu_servers` in `inventory/hosts.yml` and test with `ansible <host> -m ping`.
 
-Security-only mode simulates an upgrade with the `-security` pocket preferred (`apt-get -s -t <codename>-security dist-upgrade`) and installs, with that same preference, the packages whose new version comes from `-security`. So the security fix goes in even when `-updates` has a newer version, and that newer non-security version is not installed. Check Updates counts security updates the same way. If there are none, nothing is installed. A fix Canonical only ships in `-updates` doesn't count as security.
+Security-only mode simulates an upgrade with the `-security` pocket preferred (`apt-get -s -t <codename>-security dist-upgrade`) and installs, with that same preference, the packages whose new version comes from `-security`. So the security fix goes in even when `-updates` has a newer version, and that newer non-security version is not installed. Check Updates counts security updates the same way; if the simulation fails (broken dependencies, a mirror without `-security`), it counts by the pocket in `apt list` and the report says so in `security_check_error`, while Apply Patches stops. If there are none, nothing is installed. A fix Canonical only ships in `-updates` doesn't count as security.
 
 `apt` doesn't say which CVEs an update fixes. The controller gets them from Canonical's OVAL data (section 19), so nothing else has to be installed on Ubuntu hosts.
 
@@ -610,7 +610,7 @@ At the end of Check Updates the controller runs `playbooks/files/ubuntu_oval_cve
 - **USN OVAL** (0.6 to 2 MB per release): security notices with the version that fixes them. A notice counts when an installed package is older than that version, or the running kernel is older than the fixed one. Its CVEs go into `cves`. Those fixed only with Ubuntu Pro (`esm` versions) go into `cves_pro_only`.
 - **CVE OVAL** (5 to 14 MB per release, with `patch_ubuntu_unfixed_cves`): CVEs of installed packages that have no fixed version. The kernel is left out, since its unfixed CVEs run to hundreds per flavour and would show up in every report. The report keeps the count per priority in `unfixed_cve_counts`, the critical and high ones with their package in `unfixed_cves_top`, and every id in `unfixed_cves` for the KEV check.
 
-Each file is downloaded only when it changed and kept compiled in `patch_oval_cache_dir` (`reports/oval-cache` by default). If the download fails, the cached copy is used and the report gets `cve_data_warning`; with no copy, it gets `cve_error`. Check Updates never fails because of it. Only the package list written in the same run is used: if the one on disk is older (with `patch_collect_packages: false`), the report gets `cve_error`. To turn it off, `patch_ubuntu_cves: false`; to skip the CVE OVAL, `patch_ubuntu_unfixed_cves: false`.
+Each file is downloaded only when it changed and kept compiled in `patch_oval_cache_dir` (`reports/oval-cache` by default). If the download fails, the cached copy is used and the report gets `cve_data_warning`; with no copy, it gets `cve_error`. Each request has `patch_oval_timeout` seconds (30, DNS lookup included) and all of them `patch_oval_budget` (180); past that the cached copy is used as well. How long each file took is in `oval_request_seconds` in each host's report. Check Updates never fails because of it. Only the package list written in the same run is used: if the one on disk is older (with `patch_collect_packages: false`), the report gets `cve_error`. To turn it off, `patch_ubuntu_cves: false`; to skip the CVE OVAL, `patch_ubuntu_unfixed_cves: false`.
 
 Worth knowing:
 
@@ -724,7 +724,7 @@ ansible-playbook playbooks/docker_update.yml --check                  # current 
 | `docker_prune_dangling` | `true` | remove the images the run replaced when everything went well |
 | `docker_service_name` / `docker_manage_service` | `docker` / `true` | service name (snap Docker: `snap.docker.dockerd`) or leave it alone |
 
-The result goes to `reports/docker-runs/<host>.json`: updated images, the state of each container and, on failure, the reason. In Semaphore, create a template with `playbooks/docker_update.yml` and the same inventory. It can be scheduled like the others.
+The result goes to `reports/docker-runs/<host>.json`: updated images, the state of each container and, on failure, the reason. In Semaphore, create a template with `playbooks/docker_update.yml` and the same inventory. It can be scheduled like the others. For the AI to propose it as a plan with approval ("update the docker of joplin"), install the manifest `config/capabilities.d.example/docker_update.yml` and name the template "Docker Update", with the option to override the limit; without it the AI only knows `docker_check` and says it can't update images.
 
 Requires Docker Compose v2 (`docker compose`, not `docker-compose`); tested with Compose 5.7. The pull follows the tags in the compose file: if an application uses a moving tag such as `latest` or `release`, an update can jump a major version. For applications with a database (Immich, for instance), pin the version in the compose file or its `.env` and raise it yourself after reading the release notes, or run `docker_pull_only=true` first.
 
@@ -806,7 +806,7 @@ params:
 
 - `default` is sent even when the AI doesn't mention it.
 - `required: true`: when the value is missing the request is refused without calling Semaphore. Not combined with `default`.
-- `string` needs a `pattern`, which must match the whole value. There is no free text. A pattern over 200 characters, or with a quantified group repeated without a bound (`(a+)+`, `(\w*)*`), is refused: Python's engine can take exponential time on it and block the service. Bounded repeats (`(\d+\.){3}`) are fine.
+- `string` needs a `pattern`, which must match the whole value. There is no free text. Patterns are compiled with RE2 (`google-re2`), which matches in linear time, so no pattern can block the service. RE2 has no backreferences (`\1`) or lookarounds (`(?=`): those patterns are refused at load time, as is one over 200 characters or with a quantified group repeated without a bound (`(a+)+`). Without `google-re2` installed only simple patterns are accepted (no repeated group with a quantifier or `|` inside, at most six quantifiers) and the log says so with `re2_missing`.
 - No value may contain `{{`, `{%` or `{#`, whatever the pattern allows: Ansible renders those templates on the controller when the variable is used, before the playbook can validate it.
 - A parameter that is not in the manifest is dropped with a warning; an invalid value stops the run.
 - Names starting with `ansible_` and Ansible magic variables (`hostvars`, `groups`, `playbook_dir`...) are refused when the manifest is loaded.
@@ -838,7 +838,7 @@ The result goes to `reports/ispconfig-runs/<host>.json` (`updated`, `current`, `
 
 **The answers.** By default they are those of the interactive updater (`ispconfig_update.sh`) when you press Enter at every prompt: backup yes, reconfigure permissions in the master database no, reconfigure services yes, same panel port, no new panel certificate, reconfigure crontab yes. To change some, set `ispconfig_update_answers` in the inventory with just those keys (e.g. `{reconfigure_services: false}`): they are merged over the defaults. The file is built on the host from the sample that comes in the tar.gz itself (`docs/autoinstall_samples/autoinstall.ini.sample`): every key of the sample, each yes/no spelled as the sample spells it (`yes`/`no` or `y`/`n`), and an answer for a key the sample doesn't have stops the run. That is on purpose: with a missing key or a value it doesn't expect, `update.php` waits for an answer that never comes (ISPConfig issue 6601). The MariaDB root password goes as `default`, so `update.php` reads it from `server/lib/mysql_clientdb.conf` and it never leaves the host. A value with `;`, `#`, quotes, `=`, brackets or leading/trailing spaces is refused, because it would change the line in the file. The file is not written to the task output (Semaphore keeps it), in case an answer holds a password.
 
-**Integrity.** We found no checksums published by ISPConfig: the tar.gz relies on TLS to ispconfig.org. For more, pin each version's checksum yourself after checking it (`ispconfig_sha256: {"3.3.3p2": "<sha256>"}`) and, to make it mandatory, `ispconfig_require_sha256: true`; then a version without one is not installed.
+**Integrity.** We found no checksums published by ISPConfig, so the first download of each version pins its sha256 in `reports/ispconfig-sha256.json` and later ones, on any host, must match (turn it off with `ispconfig_sha256_pin: false`). If the file changes on ispconfig.org between two hosts or two runs, the update stops. You can give a version's checksum yourself after checking it (`ispconfig_sha256: {"3.3.3p2": "<sha256>"}`), which wins over the pinned one; with `ispconfig_require_sha256: true` a version with no sum, given or pinned, is not installed. The report has `sha256` and `sha256_source` (`ispconfig_sha256`, `pinned` or `none` for a first download).
 
 ```bash
 ansible-playbook playbooks/ispconfig_check.yml
@@ -984,7 +984,7 @@ maintenance_window_days: [5, 6]   # 0=Monday ... 6=Sunday
 - **Browser hardening**: strict CSP (`script-src 'self'`, no inline handlers), `X-Frame-Options: DENY`, `nosniff`, `no-store` on API responses. The markdown renderer escapes HTML before formatting.
 - **SSH host keys**: `host_key_checking = True` with `StrictHostKeyChecking=accept-new`: first contact is trusted and remembered, a changed key fails the run. Pre-seed `known_hosts` if you want stricter control.
 - **Secrets on disk**: `ai.env`, `.env`, `/etc/semaphore/config.json` are 0600/0640. The AI container doesn't get `config/` at all.
-- **Reports**: they hold package lists and host names. In the native install directories are 2750 and files 0640, group `patchreports` (`patch_report_dir_mode`, `patch_report_file_mode`); `install.sh` fixes those left by earlier versions. In Docker they stay 0755/0644 inside the volume, as patch-ai runs with another uid.
+- **Reports**: they hold package lists and host names. In the native install directories are 2750 and files 0640, group `patchreports` (`patch_report_dir_mode`, `patch_report_file_mode`); `install.sh` fixes those left by earlier versions. Docker uses the same modes, with the group `PATCH_REPORT_GID` (10010), which patch-ai is given too; `volume-init` fixes those left by earlier versions on every start.
 - **Client address in Docker**: patch-ai only takes `X-Forwarded-For` from nginx's fixed address (`PATCH_PROXY_IP`, in a fixed subnet `PATCH_NET_SUBNET`), so another container on `patch-net` can't pick its address to get around the failed-login throttle.
 - **LLM privacy**: prompts contain your message, host names, groups, OS versions, update counts and CVE IDs. No IPs, package lists, credentials or keys. Use a local model if host names are sensitive, or use OpenRouter with `data_collection: deny`.
 - **AI service email**: the subject only carries counts, no host names. The LLM briefing is escaped before it is turned into HTML. With `SMTP_USER` and `SMTP_SECURE=never` the password travels in clear; the service logs a warning at startup. With `SMTP_SECURE=try` and a user, if the server offers no STARTTLS (or someone in the middle strips the offer) there is no login and the mail fails; the playbooks' emails do the same. Only `never` sends the password in clear, and it has to be asked for.
