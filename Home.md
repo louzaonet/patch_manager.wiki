@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Versión 1.4.2 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
+Versión 1.4.3 (noviembre de 2026). Notas de la versión: [CHANGELOG.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.md).
 
 ## Índice
 
@@ -261,6 +261,8 @@ ssh-copy-id -i ~/.ssh/ansible_key.pub ansible@<host>
 ```
 
 Añade el host bajo `ubuntu_servers` en `inventory/hosts.yml` y pruébalo con `ansible <host> -m ping`.
+
+**Máquinas que suelen estar apagadas** (un equipo de escritorio): ponles `patch_may_be_offline: true`. Check Updates, Apply Patches, Reboot If Needed y Package Query prueban antes si responden (10 s, `patch_offline_probe_timeout`) y, si no, las dejan fuera sin que la tarea falle. En el log, la prueba sale como `FAILED ... ignoring`, que es lo esperado. El informe conserva los datos de la última vez que estuvo encendida, marcado con `offline: true` y `offline_at`, y la IA, el correo y el panel la muestran como apagada en el último check, no como check fallido. Si pasan más de `REPORT_MAX_AGE_HOURS` sin poder comprobarla, vuelve a salir como caducada. Los hosts sin la variable no se prueban: si uno no responde, la tarea falla como siempre.
 
 El modo solo seguridad simula una actualización con el pocket `-security` preferido (`apt-get -s -t <versión>-security dist-upgrade`) e instala, con esa misma preferencia, los paquetes cuya versión nueva viene de `-security`. Así entra la corrección de seguridad aunque `-updates` tenga una versión más nueva, y no se instala esa versión más nueva que no es de seguridad. Check Updates cuenta las actualizaciones de seguridad de la misma forma; si la simulación falla (dependencias rotas, un mirror sin `-security`), cuenta por el pocket de `apt list` y el informe lo dice en `security_check_error`, mientras que Apply Patches se para. Si no hay ninguna, no se instala nada. Una corrección que Canonical solo publica en `-updates` no cuenta como de seguridad.
 

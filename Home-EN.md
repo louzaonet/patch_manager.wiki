@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.4.2 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.4.3 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -261,6 +261,8 @@ ssh-copy-id -i ~/.ssh/ansible_key.pub ansible@<host>
 ```
 
 Add the host under `ubuntu_servers` in `inventory/hosts.yml` and test with `ansible <host> -m ping`.
+
+**Machines that are usually off** (a desktop): give them `patch_may_be_offline: true`. Check Updates, Apply Patches, Reboot If Needed and Package Query first test whether they answer (10 s, `patch_offline_probe_timeout`) and, if not, leave them out without failing the task. In the log the probe shows as `FAILED ... ignoring`, which is expected. The report keeps the data from the last time it was on, marked with `offline: true` and `offline_at`, and the AI, the email and the dashboard show it as off at the last check, not as a missed check. If it can't be checked for longer than `REPORT_MAX_AGE_HOURS`, it shows as stale again. Hosts without the variable are not probed: if one doesn't answer, the task fails as always.
 
 Security-only mode simulates an upgrade with the `-security` pocket preferred (`apt-get -s -t <codename>-security dist-upgrade`) and installs, with that same preference, the packages whose new version comes from `-security`. So the security fix goes in even when `-updates` has a newer version, and that newer non-security version is not installed. Check Updates counts security updates the same way; if the simulation fails (broken dependencies, a mirror without `-security`), it counts by the pocket in `apt list` and the report says so in `security_check_error`, while Apply Patches stops. If there are none, nothing is installed. A fix Canonical only ships in `-updates` doesn't count as security.
 
