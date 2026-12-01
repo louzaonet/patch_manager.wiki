@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.4.3 (November 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.4.4 (December 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -262,7 +262,7 @@ ssh-copy-id -i ~/.ssh/ansible_key.pub ansible@<host>
 
 Add the host under `ubuntu_servers` in `inventory/hosts.yml` and test with `ansible <host> -m ping`.
 
-**Machines that are usually off** (a desktop): give them `patch_may_be_offline: true`. Check Updates, Apply Patches, Reboot If Needed and Package Query first test whether they answer (10 s, `patch_offline_probe_timeout`) and, if not, leave them out without failing the task. In the log the probe shows as `FAILED ... ignoring`, which is expected. The report keeps the data from the last time it was on, marked with `offline: true` and `offline_at`, and the AI, the email and the dashboard show it as off at the last check, not as a missed check. If it can't be checked for longer than `REPORT_MAX_AGE_HOURS`, it shows as stale again. Hosts without the variable are not probed: if one doesn't answer, the task fails as always.
+**Machines that are usually off** (a desktop): give them `patch_may_be_offline: true`. Check Updates, Apply Patches, Reboot If Needed and Package Query first test whether they answer (about 14 s; `patch_offline_probe_timeout`) and, if not, leave them out without failing the task. In the log the probe shows as `FAILED ... ignoring`, which is expected. The report keeps the data from the last time it was on, marked with `offline: true` and `offline_at`, and the AI, the email and the dashboard show it as off at the last check, not as a missed check. If it can't be checked for longer than `REPORT_MAX_AGE_HOURS`, it shows as stale again. Hosts without the variable are not probed: if one doesn't answer, the task fails as always.
 
 Security-only mode simulates an upgrade with the `-security` pocket preferred (`apt-get -s -t <codename>-security dist-upgrade`) and installs, with that same preference, the packages whose new version comes from `-security`. So the security fix goes in even when `-updates` has a newer version, and that newer non-security version is not installed. Check Updates counts security updates the same way; if the simulation fails (broken dependencies, a mirror without `-security`), it counts by the pocket in `apt list` and the report says so in `security_check_error`, while Apply Patches stops. If there are none, nothing is installed. A fix Canonical only ships in `-updates` doesn't count as security.
 
@@ -859,7 +859,7 @@ Check Updates asks each Ubuntu host with `do-release-upgrade --check-dist-upgrad
 
 1. Refuses when the host is blocked (below) or the offer isn't an LTS (`patch_release_upgrade_interim: true` to allow it).
 2. Installs the pending updates of the current release and reboots if needed, as `do-release-upgrade` requires.
-3. Notes the systemd units that already failed and the state of the web stack.
+3. Notes the systemd units that already failed and the state of the web stack. Units in `patch_ignored_failed_units` don't count; by default `console-getty.service`, the container's console login, which failed on a freshly upgraded 26.04 while nothing else did.
 4. LXD snapshot.
 5. `do-release-upgrade -f DistUpgradeViewNonInteractive`, with a time limit of `patch_release_upgrade_timeout` seconds (7200 by default).
 6. Reboots and checks that the offered release is running.
