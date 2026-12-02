@@ -2,7 +2,7 @@
 
 # Patch Manager: Wiki
 
-Version 1.4.4 (December 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
+Version 1.4.5 (December 2026). Release notes: [CHANGELOG.en.md](https://github.com/louzaonet/patch_manager/blob/main/CHANGELOG.en.md).
 
 ## Table of Contents
 
@@ -939,7 +939,7 @@ Use `ansible_facts['...']` in new playbooks; the old injected `ansible_*` fact v
 
 - One file: `inventory/hosts.yml`. Group variables: `inventory/group_vars/` (Ansible loads them because they sit next to the inventory file).
 - Every managed host goes in exactly one of `ubuntu_servers`, `rocky_servers`, `macos_servers`, `windows_servers` (directly or through child groups). Logical groups like `production` are for `--limit` and appear in the dashboard target list.
-- `patch_criticality: high | medium | low` per host feeds the risk score.
+- `patch_criticality: high | medium | low` per host feeds the risk score (15%). It is the host's priority in the inventory, not its risk class: a host with `high` can be LOW when nothing is pending.
 - `patch_reboot_blocked: true` on a host or group means no playbook reboots it, whatever `patch_reboot_allowed` says, including an approved plan without "Prevent reboots". Use it for LXD or VM hosts (a reboot stops their guests) and for the host that runs Semaphore. To reboot one on purpose: `reboot_if_needed.yml --limit <host> -e patch_reboot_blocked=false`.
 
   ```yaml
